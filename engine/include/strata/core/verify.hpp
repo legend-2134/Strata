@@ -351,12 +351,12 @@ public:
     /// (its graphs are captured there).
     void set_always_publish(bool on) {
         always_publish_ = on;
-        if (on) { device_plan_ = false; device_hits_ = false; }
+        if (on) { device_plan_ = false; device_hits_ = false; hybrid_dev_hits_ = false; }
     }
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host.  The pointer must outlive the verifier's windows.
     bool set_adapt_gate(AdaptGate* g) {
-        if (g != nullptr && (device_plan_ || device_hits_)) return false;
+        if (g != nullptr && (device_plan_ || device_hits_ || hybrid_dev_hits_)) return false;
         adapt_gate_ = g;
         return true;
     }
@@ -439,6 +439,10 @@ public:
     bool device_hits_active() const {
         return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
                adapt_gate_ == nullptr && m_bal_ == nullptr;
+    }
+    bool hybrid_dev_hits_active() const {
+        return hybrid_dev_hits_ && !no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
+               adapt_gate_ == nullptr;
     }
 
     /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp
@@ -605,6 +609,7 @@ private:
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
+    bool hybrid_dev_hits_ = false;        ///< STRATA_HYBRID_DEV_HITS: on-device VRAM hits + concurrent host PCIe/CPU misses
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
@@ -788,6 +793,7 @@ private:
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
+    int32_t* vram_plan_ = nullptr;                                // on-device VRAM hit plan for STRATA_HYBRID_DEV_HITS
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses
     static constexpr int64_t kStagingBlobs = 16;
     static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (of <= 16)

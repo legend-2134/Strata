@@ -6050,7 +6050,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
 template<int TD>
-__global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, 4) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_dst,
@@ -6069,14 +6069,96 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     const bool use_sub8 = kDownSplit && (n_items == 40 || n_items == 20);
+    // Bank-conflict-free staged planes + simultaneous 2-row ILP for IQ4_NL (TD == 20) and Q2_0 (TD == 42) at hb == 20:
+    // same 2,880 B shared memory footprint as raw block_q8_1, halves LDS loads and ds conversions, 100% bitwise equal to v1!
+    constexpr bool kEdD20 = (TD == 20);
+    constexpr bool kEdD42 = (TD == 42);
+    const bool use_ed_d20 = kEdD20 && hb == ED_HB && n_items == 40;
+    const bool use_ed_d42 = kEdD42 && hb == ED_HB && n_items == 20;
+    int4* s_u20 = reinterpret_cast<int4*>(sh_raw);
+    float* s_ds20 = reinterpret_cast<float*>(s_u20 + LDS_NT * 2 * ED_HB);
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
-        {
+        if (use_ed_d20) {
+            for (int c = 0; c < cn; ++c) ed_stage_entry<ED_HB, false>(s_u20, s_ds20, c, hq + (size_t) (c0 + c) * hb, tid);
+        } else if (use_ed_d42) {
+            for (int c = 0; c < cn; ++c) ed_stage_entry<ED_HB, true>(s_u20, s_ds20, c, hq + (size_t) (c0 + c) * hb, tid);
+        } else {
             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
             for (int i = tid; i < cn * hb * 9; i += 256) sh_raw[i] = src[i];
         }
         __syncthreads();
+        if (use_ed_d20) {
+            if constexpr (TD == 20) {
+                const int sub_row = (tid >> 3);   // 0..31 within block
+                const int slane = tid & 7;        // 0..7 within sub-warp
+                const int r0 = blockIdx.x * LDS_RB + sub_row;
+                const int r1 = r0 + 32;
+                if (r0 < nrow) {
+                    const uint8_t* wr[2] = {
+                        blob + L.down_off + (size_t) r0 * L.d_row,
+                        blob + L.down_off + (size_t) (r1 < nrow ? r1 : r0) * L.d_row
+                    };
+                    const int2* s_p = reinterpret_cast<const int2*>(s_u20);
+                    auto pass_ed20 = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        float s[2][NTC];
+                        ed_d20_rows<2, NTC>(wr, s_p, s_ds20, slane, s);
+                        if (slane == 0) {
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const size_t dst_base = (size_t) ent_dst[c0 + j] * L.n_embd;
+                                out[dst_base + r0] = s[0][j];
+                                if (r1 < nrow) out[dst_base + r1] = s[1][j];
+                            }
+                        }
+                    };
+                    switch (cn) {
+                        case 1: pass_ed20(std::integral_constant<int, 1>{}); break;
+                        case 2: pass_ed20(std::integral_constant<int, 2>{}); break;
+                        case 3: pass_ed20(std::integral_constant<int, 3>{}); break;
+                        default: pass_ed20(std::integral_constant<int, 4>{}); break;
+                    }
+                }
+            }
+            continue;
+        }
+        if (use_ed_d42) {
+            if constexpr (TD == 42) {
+                const int sub_row = (tid >> 4);   // 0..15 within block (16 sub-warps x 16 lanes)
+                const int slane = tid & 15;
+                for (int p = 0; p < 2; ++p) {
+                    const int r0 = blockIdx.x * LDS_RB + p * 32 + sub_row;
+                    const int r1 = r0 + 16;
+                    if (r0 >= nrow) break;
+                    const uint8_t* wr[2] = {
+                        blob + L.down_off + (size_t) r0 * L.d_row,
+                        blob + L.down_off + (size_t) (r1 < nrow ? r1 : r0) * L.d_row
+                    };
+                    auto pass_ed42 = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        float s[2][NTC];
+                        ed_d42_rows<2, NTC>(wr, s_u20, s_ds20, slane, s);
+                        if (slane == 0) {
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const size_t dst_base = (size_t) ent_dst[c0 + j] * L.n_embd;
+                                out[dst_base + r0] = s[0][j];
+                                if (r1 < nrow) out[dst_base + r1] = s[1][j];
+                            }
+                        }
+                    };
+                    switch (cn) {
+                        case 1: pass_ed42(std::integral_constant<int, 1>{}); break;
+                        case 2: pass_ed42(std::integral_constant<int, 2>{}); break;
+                        case 3: pass_ed42(std::integral_constant<int, 3>{}); break;
+                        default: pass_ed42(std::integral_constant<int, 4>{}); break;
+                    }
+                }
+            }
+            continue;
+        }
         if (use_sub8) {
             // 8-lane sub-warp (4 rows/warp = 32 rows/block in 2 passes of 32 = 64 rows), 100% active lanes + hoisted load!
             const int sub_row = (tid >> 3);   // 0..31 within block
@@ -6185,7 +6267,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports Q4_K (12), Q5_K (13), and NVFP4 (40) with exact tail scales in addition to IQ*.
 template<int TG>
-__global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, 4) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_tok,
@@ -6193,8 +6275,9 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
                                                               block_q8_1* __restrict__ hq) {
     using F = Fmt<TG>;
     constexpr bool kHasGrid = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
-    // TG == 21 (IQ3_S): stage 512 grid entries + 256 lo-nibble + 256 hi-nibble sign masks = 1024 uint32s for Split<21>::load<true>!
-    constexpr int kGridN = kHasGrid ? (TG == 22 ? 1024 : TG == 21 ? 1024 : TG == 17 ? 512 : 256) : 1;
+    // TG == 18 (IQ3_XXS): 256 grid + 128 lo + 128 hi sign masks = 512 uint32s for Split<18>::load<true>!
+    // TG == 21 (IQ3_S):   512 grid + 256 lo + 256 hi sign masks = 1024 uint32s for Split<21>::load<true>!
+    constexpr int kGridN = kHasGrid ? (TG == 22 ? 1024 : TG == 21 ? 1024 : (TG == 17 || TG == 18) ? 512 : 256) : 1;
     using GT = typename std::conditional<(TG == 16 || TG == 17 || TG == 22), uint64_t, uint32_t>::type;
     __shared__ GT sgrid[kGridN];
     __shared__ float res[LDS_NT][64];
@@ -6205,7 +6288,9 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
     if constexpr (kHasGrid) {
         const GT* gsrc = GridOf<TG>::src();
         for (int i = tid; i < GridOf<TG>::N; i += 256) sgrid[i] = gsrc[i];
-        if constexpr (TG == 21) {
+        if constexpr (TG == 18) {
+            stage_iq3xxs_masks(reinterpret_cast<uint32_t*>(sgrid), tid, 256);
+        } else if constexpr (TG == 21) {
             // Fill sign mask tables at [512..767] (low nibble) and [768..1023] (high nibble) for Split<21>::load<true>.
             const uint32_t m_lo = (uint32_t) nib_mask((uint32_t) tid);
             const uint32_t m_hi = (uint32_t) nib_mask((uint32_t) tid >> 4);
@@ -6220,18 +6305,53 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int r0 = blockIdx.x * 32;
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
+    // Bank-conflict-free 16-byte activation staging (same 11,520 B smem as raw block_q8_1) for IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S at n_embd=2560:
+    // loads u[8] with two LDS.128 instead of nine bank-conflicted LDS.32, shares u[8] across gate+up, bit-exact!
+    constexpr bool kEdGu = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
+    const bool use_ed_gu = kEdGu && xb == ED_XB && (nb * F::ipb == 80);
+    int4* s_u = reinterpret_cast<int4*>(sx_raw);
+    float* s_ds = reinterpret_cast<float*>(s_u + LDS_NT * 2 * ED_XB);
     auto wrow = [&](int i) -> const uint8_t* {   // i < 32: gate row r0 + i, else up row r0 + i - 32
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
-        for (int j = 0; j < cn; ++j) {
-            const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
-            for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
+        if (use_ed_gu) {
+            for (int j = 0; j < cn; ++j) ed_stage_entry<ED_XB, true>(s_u, s_ds, j, xq + (size_t) ent_tok[c0 + j] * ED_XB, tid);
+        } else {
+            for (int j = 0; j < cn; ++j) {
+                const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+                for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
+            }
         }
         __syncthreads();
-        if (kSplit<TG> && (nb * F::ipb == 80)) {
+        if (use_ed_gu) {
+            if constexpr (kEdGu) {
+                const int sub = tid >> 4;
+                const int t16 = tid & 15;
+                for (int p = 0; p < 2; ++p) {
+                    const int i0 = p * 16 + sub;
+                    const int i1 = 32 + i0;
+                    const uint8_t* wr[2] = { wrow(i0), wrow(i1) };
+                    auto pass_ed = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        float s[2][NTC];
+                        ed_gu_rows<TG, 2, NTC>(wr, s_u, s_ds, (const uint32_t*) sgrid, t16, s);
+                        if (t16 == 0) {
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) { res[j][i0] = s[0][j]; res[j][i1] = s[1][j]; }
+                        }
+                    };
+                    switch (cn) {
+                        case 1: pass_ed(std::integral_constant<int, 1>{}); break;
+                        case 2: pass_ed(std::integral_constant<int, 2>{}); break;
+                        case 3: pass_ed(std::integral_constant<int, 3>{}); break;
+                        default: pass_ed(std::integral_constant<int, 4>{}); break;
+                    }
+                }
+            }
+        } else if (kSplit<TG> && (nb * F::ipb == 80)) {
             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes (0 idle
             // lanes on k=64..79), halves shared activation reads, bitwise identical addition tree to warp_sum!
             const int sub = tid >> 4;
@@ -6244,7 +6364,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
                 auto pass16 = [&](auto ntc) {
                     constexpr int NTC = decltype(ntc)::value;
                     if constexpr (kSplit<TG>) {
-                        constexpr bool kStageSplit = (TG == 16 || TG == 21 || TG == 22);
+                        constexpr bool kStageSplit = (TG == 16 || TG == 18 || TG == 21 || TG == 22);
                         int off[NTC];
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) off[j] = j * xb;
@@ -6827,9 +6947,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
     // 147-verify STRATA_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
+    // Mode 9 (sm_86 hybrid): native_gu_swiglu_kernel (zero LDS activation/grid staging copy) + our upgraded native_down_lds_kernel (514-589 GB/s)!
     bool gs_done = false;
 #if STRATA_EXP_LAYOUTS
-    const bool gs_layout = !fused_gu && em0 == 0;
+    const bool gs_layout = !fused_gu && (em0 == 0 || em0 == 9);
 #else
     const bool gs_layout = true;
 #endif
@@ -6868,7 +6989,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: if (em0 >= 7) native_gu_lds_kernel<22, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<22, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<22, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         }
     } else {
-    const int em = em0 >= 5 ? kExpFallback : em0;
+    const int em = em0 == 9 ? 0 : (em0 >= 5 ? kExpFallback : em0);
     const dim3 ggu_amd((unsigned) ((2 * L.n_ff + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) cap_groups);
 #define STRATA_GU_AMD(T) \
     case T: if (em == 1) native_gu_amd_kernel<T, 1><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
@@ -6942,7 +7063,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     cudaGetDevice(&dev_d);
     // gfx1151: the LDS down kernel is slower than the CUDA layout for IQ4_NL (86 vs 63 us, 24 groups) and faster for Q2_0 (-18%)
     const bool lds_down_ok = L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d));
-    if ((em0d == 7 || em0d == 8) && lds_down_ok) {
+    if ((em0d == 7 || em0d == 8 || em0d == 9) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         if (L.d_type == 20) native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);

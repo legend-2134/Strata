@@ -5448,6 +5448,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) kind[i] = kd;
             if (kd != 0 || P.device_hits_only) continue;   // the VRAM groups first; skipped when planned on-device
+            if (P.hybrid_device_hits) {
+                for (int64_t i = i0; i < n; ++i)
+                    if (first_of[i] == i0) P.dst[entries++] = (int32_t) i;
+                continue;
+            }
             P.ptr[groups] = ptr;
             P.start[groups] = entries;
             for (int64_t i = i0; i < n; ++i)
@@ -7136,7 +7141,8 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     if (slots <= 0) return nullptr;
     const char* dp = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
     const char* dh = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-    if ((dp && std::atoi(dp) != 0) || (dh && std::atoi(dh) != 0)) {
+    const char* hy = std::getenv("STRATA_HYBRID_DEV_HITS");
+    if ((dp && std::atoi(dp) != 0) || (dh && std::atoi(dh) != 0) || (hy && std::atoi(hy) != 0)) {
         std::fprintf(stderr, "strata serve: foresight swap: off beside STRATA_VERIFY_DEVICE_PLAN/HITS (the device would plan "
                              "resident layers without the host)\n");
         return nullptr;

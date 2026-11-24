@@ -1258,6 +1258,9 @@ bool dense_i8_tc_prefill_enabled() {
         return std::atoi(v) != 0 ? 1 : 0;
     }();
     if (env == 0) return false;
+    // Measured on RTX 3090 (sm_86, dense_i8_tc_test --bench): deq+cuBLAS is 2.1x-2.5x faster than dense_i8_tc_prefill
+    // across Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS (1.36-1.56 ms vs 2.65-3.48 ms). Keep opt-in (=1) on sm_86.
+    if (env < 0 && current_cc() == 86) return false;
     return dense_i8_tc_supported();
 }
 

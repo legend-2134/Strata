@@ -71,9 +71,56 @@ inline float row_dot_ggml_one(const uint8_t* row, int nblocks, const block_q8_K*
 template <int TY> STRATA_ROWS_FN
 void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const block_q8_K* y, float* ff,
                  int r0, int r1) {
+    const int nblocks = n / QK_K;
+    if constexpr (TY == 17 || TY == 21 || TY == 121) {
+        for (int r = r0; r < r1; ++r) {
+            const float g = row_dot_ggml_one<TY>(blob + (size_t) r * gu_row, nblocks, y);
+            const float u = row_dot_ggml_one<TY>(blob + up_off + (size_t) r * gu_row, nblocks, y);
+            ff[r] = (g / (1.f + std::exp(-g))) * u;
+        }
+        return;
+    }
+    // Fused gate + up block loop: shares y[i].qs loads and prefetches both weight streams concurrently (bit-exact).
+    const int pf = prefetch_distance();
     for (int r = r0; r < r1; ++r) {
-        const float g = row_dot_ggml_one<TY>(blob + (size_t) r * gu_row, n / QK_K, y);
-        const float u = row_dot_ggml_one<TY>(blob + up_off + (size_t) r * gu_row, n / QK_K, y);
+        const uint8_t* row_g = blob + (size_t) r * gu_row;
+        const uint8_t* row_u = blob + up_off + (size_t) r * gu_row;
+        __m256 accum_g = _mm256_setzero_ps();
+        __m256 accum_u = _mm256_setzero_ps();
+        for (int i = 0; i < nblocks; ++i) {
+            const uint8_t* blkg = row_g + (size_t) i * Fmt32<TY>::bytes;
+            const uint8_t* blku = row_u + (size_t) i * Fmt32<TY>::bytes;
+            rows_ahead(blkg, pf);
+            rows_ahead(blku, pf);
+            __m256i sumsg[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
+            __m256i sumsu[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
+            for (int j = 0; j < 4; ++j)
+                for (int half = 0; half < 2; ++half) {
+                    const __m256i act = _mm256_loadu_si256((const __m256i*) (y[i].qs + 64 * j + 32 * half));
+                    __m256i gg, sgng, scg;
+                    Fmt32<TY>::decode(blkg, j, half, gg, sgng, scg);
+                    sumsg[half] = madd_add(sumsg[half], _mm256_maddubs_epi16(gg, _mm256_sign_epi8(act, sgng)), scg);
+                    __m256i gu, sgnu, scu;
+                    Fmt32<TY>::decode(blku, j, half, gu, sgnu, scu);
+                    sumsu[half] = madd_add(sumsu[half], _mm256_maddubs_epi16(gu, _mm256_sign_epi8(act, sgnu)), scu);
+                }
+            const float yd = y[i].d;
+            accum_g = _mm256_fmadd_ps(_mm256_set1_ps(h2f(u16(blkg)) * yd),
+                                      _mm256_cvtepi32_ps(_mm256_add_epi32(sumsg[0], sumsg[1])), accum_g);
+            accum_u = _mm256_fmadd_ps(_mm256_set1_ps(h2f(u16(blku)) * yd),
+                                      _mm256_cvtepi32_ps(_mm256_add_epi32(sumsu[0], sumsu[1])), accum_u);
+        }
+        float g, u;
+        if constexpr (TY == 16 || TY == 17 || TY == 22 || TY == 122) {
+            g = 0.125f * ggml_hsum8(accum_g);
+            u = 0.125f * ggml_hsum8(accum_u);
+        } else if constexpr (TY == 18 || TY == 118) {
+            g = 0.25f * ggml_hsum8(accum_g);
+            u = 0.25f * ggml_hsum8(accum_u);
+        } else {
+            g = ggml_hsum8(accum_g);
+            u = ggml_hsum8(accum_u);
+        }
         ff[r] = (g / (1.f + std::exp(-g))) * u;
     }
 }
@@ -320,6 +367,53 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
             iq1m_pre_build(y[t], nb, pre.data() + (size_t) t * nb * 128);
             aux[t] = pre.data() + (size_t) t * nb * 128;
         }
+    }
+    if constexpr (TY != 17 && TY != 21 && TY != 121 && TY != 29 && NT <= 2) {
+        // Fused gate + up block loop for 1-2 tokens: halves activation loads & overlaps both weight streams (bit-exact).
+        const int pf = prefetch_distance();
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row_g = blob + (size_t) r * gu_row;
+            const uint8_t* row_u = blob + up_off + (size_t) r * gu_row;
+            __m256 accfg[NT], accfu[NT];
+            for (int t = 0; t < NT; ++t) { accfg[t] = _mm256_setzero_ps(); accfu[t] = _mm256_setzero_ps(); }
+            for (int i = 0; i < nb; ++i) {
+                const uint8_t* blkg = row_g + (size_t) i * Fmt32<TY>::bytes;
+                const uint8_t* blku = row_u + (size_t) i * Fmt32<TY>::bytes;
+                rows_ahead(blkg, pf);
+                rows_ahead(blku, pf);
+                __m256i accig[NT], acciu[NT];
+                for (int t = 0; t < NT; ++t) { accig[t] = _mm256_setzero_si256(); acciu[t] = _mm256_setzero_si256(); }
+                for (int j = 0; j < 4; ++j) {
+                    for (int half = 0; half < 2; ++half) {
+                        const int off = 64 * j + 32 * half;
+                        __m256i yv[NT];
+                        for (int t = 0; t < NT; ++t)
+                            yv[t] = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+                        __m256i gg, sgng, scg;
+                        Fmt32<TY>::decode(blkg, j, half, gg, sgng, scg);
+                        for (int t = 0; t < NT; ++t)
+                            accig[t] = madd_add(accig[t], _mm256_maddubs_epi16(gg, _mm256_sign_epi8(yv[t], sgng)), scg);
+                        __m256i gu, sgnu, scu;
+                        Fmt32<TY>::decode(blku, j, half, gu, sgnu, scu);
+                        for (int t = 0; t < NT; ++t)
+                            acciu[t] = madd_add(acciu[t], _mm256_maddubs_epi16(gu, _mm256_sign_epi8(yv[t], sgnu)), scu);
+                    }
+                }
+                const float dxg = EX ? h2f(u16(blkg)) : h2f(u16(blkg)) * Fmt32<TY>::K;
+                const float dxu = EX ? h2f(u16(blku)) : h2f(u16(blku)) * Fmt32<TY>::K;
+                for (int t = 0; t < NT; ++t) {
+                    const float yd = y[t][i].d;
+                    accfg[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxg * yd), _mm256_cvtepi32_ps(accig[t]), accfg[t]);
+                    accfu[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxu * yd), _mm256_cvtepi32_ps(acciu[t]), accfu[t]);
+                }
+            }
+            for (int t = 0; t < NT; ++t) {
+                const float g = EX ? Fmt32<TY>::K * ggml_hsum8(accfg[t]) : hsum8(accfg[t]);
+                const float u = EX ? Fmt32<TY>::K * ggml_hsum8(accfu[t]) : hsum8(accfu[t]);
+                ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+            }
+        }
+        return;
     }
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
@@ -616,7 +710,51 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
     const __m128i m4b = _mm_set1_epi8(0x0f);
     const int nb = n / QK4_NL;
     const int pf = prefetch_distance();
-    for (int r = r0; r < r1; ++r) {
+    int r = r0;
+    // Dual-row blocking for NT <= 4: halves q8_0 activation + scale loads and hides vfmadd latency on Zen 3
+    // while keeping each row's exact sequential float accumulation order (bit-exact to single-row).
+    if constexpr (NT <= 4) {
+        for (; r + 1 < r1; r += 2) {
+            const uint8_t* row0 = w + (size_t) r * row_bytes;
+            const uint8_t* row1 = row0 + row_bytes;
+            __m256 acc0[NT], acc1[NT];
+            for (int t = 0; t < NT; ++t) { acc0[t] = _mm256_setzero_ps(); acc1[t] = _mm256_setzero_ps(); }
+            for (int ib = 0; ib < nb; ++ib) {
+                const uint8_t* blk0 = row0 + (size_t) ib * sizeof(block_iq4_nl);
+                const uint8_t* blk1 = row1 + (size_t) ib * sizeof(block_iq4_nl);
+                if (pf > 0 && (ib & 1) == 0) {
+                    _mm_prefetch((const char*) blk0 + pf, _MM_HINT_T0);
+                    _mm_prefetch((const char*) blk1 + pf, _MM_HINT_T0);
+                }
+                const __m128i bits0 = _mm_loadu_si128((const __m128i*) (blk0 + 2));
+                const __m128i bits1 = _mm_loadu_si128((const __m128i*) (blk1 + 2));
+                const __m256i q40 = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(bits0, m4b))),
+                    _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits0, 4), m4b)), 1);
+                const __m256i q41 = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(bits1, m4b))),
+                    _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits1, 4), m4b)), 1);
+                const __m256i aq0 = _mm256_sign_epi8(q40, q40);
+                const __m256i aq1 = _mm256_sign_epi8(q41, q41);
+                const float dx0 = h2f(u16(blk0));
+                const float dx1 = h2f(u16(blk1));
+                for (int t = 0; t < NT; ++t) {
+                    const block_q8_0& b = y[t][ib];
+                    const __m256i q8 = _mm256_loadu_si256((const __m256i*) b.qs);
+                    const float dy = h2f(b.d);
+                    const __m256i p0 = dot4u(aq0, _mm256_sign_epi8(q8, q40));
+                    const __m256i p1 = dot4u(aq1, _mm256_sign_epi8(q8, q41));
+                    acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx0 * dy), _mm256_cvtepi32_ps(p0), acc0[t]);
+                    acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx1 * dy), _mm256_cvtepi32_ps(p1), acc1[t]);
+                }
+            }
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = hsum8(acc0[t]);
+                out[t][r + 1] = hsum8(acc1[t]);
+            }
+        }
+    }
+    for (; r < r1; ++r) {
         const uint8_t* row = w + (size_t) r * row_bytes;
         __m256 accf[NT];
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();

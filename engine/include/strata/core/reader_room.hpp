@@ -10,6 +10,8 @@
 // keeps the reader's room in the reserve, as before the change: the server then finds it free and starts the reader on the card.
 // The mode is decided once, at start (the arena / file pass loop); nothing enters it later.
 
+#include <cstdlib>
+
 namespace strata::core {
 
 /// The reader's room, the same number as the server's VISION_RESERVE_MIB (serve/server.py) and the reader's elastic_mib.
@@ -19,7 +21,12 @@ inline constexpr int kReaderRoomMib = 2048;
 /// asked to give the reader its room on demand (--vram-elastic); `ram_copy_mode`: the resident RAM mode, in which the cache refuses
 /// to resize.  Only all three together raise the reserve, and never above what was asked when that is larger.
 inline int reader_room_reserve_mib(int reserve_mib, bool vision, bool vram_elastic, bool ram_copy_mode) {
-    if (vision && vram_elastic && ram_copy_mode && reserve_mib < kReaderRoomMib) return kReaderRoomMib;
+    int room = kReaderRoomMib;
+    if (const char* e = std::getenv("STRATA_VISION_RESERVE_MIB"); e != nullptr && e[0] != '\0') {
+        const int v = std::atoi(e);
+        if (v >= 0) room = v;
+    }
+    if (vision && vram_elastic && ram_copy_mode && reserve_mib < room) return room;
     return reserve_mib;
 }
 
