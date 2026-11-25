@@ -647,17 +647,14 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
 
 __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
-    const long long total = (long long) *n * per;
-    long long kd = -1;
-    uint4* d = nullptr;
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (long long) gridDim.x * blockDim.x) {
-        const long long k = i / per, off = i - k * per;
-        if (k != kd) {   // the blob's target, read once per blob a thread visits
-            kd = k;
-            d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) dst2[k] : dst + k * per;
-        }
-        d[off] = ((const uint4*) src[k])[off];
+    const int nb = *n;
+    if (nb <= 0) return;
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long) gridDim.x * blockDim.x;
+    for (int k = 0; k < nb; ++k) {
+        const uint4* __restrict__ s = (const uint4*) src[k];
+        uint4* __restrict__ d = (dst2 != nullptr && dst2[k] != 0) ? (uint4*) dst2[k] : (dst + (long long) k * per);
+        for (long long off = tid; off < per; off += stride) d[off] = s[off];
     }
 }
 
@@ -761,7 +758,12 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
                  const unsigned long long* dst2) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    static const int blocks = [] {
+        const char* v = std::getenv("STRATA_FETCH_BLOCKS");
+        const int b = v ? std::atoi(v) : 64;
+        return b > 0 ? b : 64;
+    }();
+    fetch_blobs_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
     check("fetch_blobs");
 }
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {

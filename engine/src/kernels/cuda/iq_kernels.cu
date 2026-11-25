@@ -6925,23 +6925,32 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = !nib_layout(L) && em0 == 8 &&
+    static const int mode9_fused_min_ent = [] {
+        const char* v = std::getenv("STRATA_MODE9_FUSED_MIN_ENT");
+        return v ? std::atoi(v) : 21;   // T<=2 (<=20 entries): gu_swiglu; T>=3 (>=21 entries): 100KB-carveout gu_fused
+    }();
+    const bool mode9_use_fused = em0 == 9 && cap_entries >= mode9_fused_min_ent;
+    const bool fused_gu = !nib_layout(L) && (em0 == 8 || mode9_use_fused) &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 ||
                            L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 40) &&
                           L.n_ff % 32 == 0;
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        auto launch_gu_fused = [&]<int TG>() {
+            // Keep default Ampere L1/smem carveout on native_gu_fused_kernel: shrinking L1 to 28 KB hurts T>=5 multi-pass weight reuse!
+            native_gu_fused_kernel<TG><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        };
         switch (L.gu_type) {
-            case 12: native_gu_fused_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 13: native_gu_fused_kernel<13><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 16: native_gu_fused_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 17: native_gu_fused_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 18: native_gu_fused_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 21: native_gu_fused_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 23: native_gu_fused_kernel<23><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 40: native_gu_fused_kernel<40><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            default: native_gu_fused_kernel<22><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 12: launch_gu_fused.template operator()<12>(); break;
+            case 13: launch_gu_fused.template operator()<13>(); break;
+            case 16: launch_gu_fused.template operator()<16>(); break;
+            case 17: launch_gu_fused.template operator()<17>(); break;
+            case 18: launch_gu_fused.template operator()<18>(); break;
+            case 21: launch_gu_fused.template operator()<21>(); break;
+            case 23: launch_gu_fused.template operator()<23>(); break;
+            case 40: launch_gu_fused.template operator()<40>(); break;
+            default: launch_gu_fused.template operator()<22>(); break;
         }
         check("native_expert_grouped/gu fused");
     }
@@ -7066,9 +7075,21 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if ((em0d == 7 || em0d == 8 || em0d == 9) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-        if (L.d_type == 20) native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else if (L.d_type == 40) native_down_lds_kernel<40><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else native_down_lds_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        auto launch_down_lds = [&]<int TD>() {
+#if !defined(__HIPCC__)
+            static const bool carved = [] {
+                (void) cudaFuncSetAttribute(native_down_lds_kernel<TD>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout,
+                                            cudaSharedmemCarveoutMaxShared);
+                return true;
+            }();
+            (void) carved;
+#endif
+            native_down_lds_kernel<TD><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        };
+        if (L.d_type == 20) launch_down_lds.template operator()<20>();
+        else if (L.d_type == 40) launch_down_lds.template operator()<40>();
+        else launch_down_lds.template operator()<42>();
         check("native_expert_grouped/down");
         return;
     }

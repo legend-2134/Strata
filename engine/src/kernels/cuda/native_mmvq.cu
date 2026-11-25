@@ -3716,15 +3716,14 @@ constexpr IlRows kIlRows_61[] = {
     {14, {{0, 0, 2, 2, 2}, {0, 4, 4, 4, 4}, {2, 4, 2, 2, 2}}},   // Q6_K
     {11, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {1, 1, 1, 1, 1}}},   // Q3_K
 };
-// RTX 30-series (sm_86), 143-dense: read off mmvq_il_parity --bench --emit-table on an RTX A4000 with the engine's real
-// shapes (the output projections have 6144 inputs, not 4096), per cell the rows count whose worst measured shape is under
-// 0.97 of native_mmvq's time. The four older rows are the shared table's; Q3_K (the Q2_0 pack's main dense type) is new.
+// RTX 3090 (sm_86, 82 SMs, 936 GB/s): measured on this card by mmvq_il_parity --bench --emit-table --pf 0,3,4
+// (every case T=1..8, rows 1/2/4, pf 0/3/4 bitwise identical to native_mmvq).
 constexpr IlRows kIlRows_86[] = {
-    {23, {{0, 0, 0, 0, 0}, {0, 0, 2, 4, 4}, {0, 1, 1, 1, 1}}},   // IQ4_XS
-    {12, {{0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q4_K
-    {13, {{0, 0, 1, 1, 1}, {0, 4, 1, 1, 1}, {0, 1, 1, 1, 2}}},   // Q5_K
-    {14, {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 2}, {0, 0, 1, 1, 1}}},   // Q6_K
-    {11, {{1, 2, 2, 2, 2}, {1, 1, 1, 2, 2}, {1, 1, 1, 1, 1}}},   // Q3_K (two runs; 2560x10240 at 4 columns 120 -> 70 us)
+    {23, {{0, 4, 2, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 1, 2, 4}}},   // IQ4_XS
+    {12, {{0, 2, 2, 4, 4}, {0, 2, 2, 4, 4}, {0, 2, 2, 1, 1}}},   // Q4_K
+    {13, {{0, 0, 0, 4, 0}, {0, 2, 4, 4, 2}, {0, 0, 2, 4, 2}}},   // Q5_K
+    {14, {{0, 0, 0, 2, 2}, {0, 0, 0, 4, 2}, {0, 4, 4, 4, 4}}},   // Q6_K
+    {11, {{0, 2, 2, 2, 2}, {0, 4, 2, 4, 4}, {0, 4, 1, 2, 4}}},   // Q3_K
 };
 // RTX PRO 5000 Blackwell (sm_120), 147-verify: read off mmvq_il_parity --bench --emit-table with the engine's shapes, the
 // same 3% rule; it takes the interleaved kernels in more cells than the shared table (e.g. the Q5_K head at 2 columns
@@ -3772,6 +3771,13 @@ constexpr IlPf kIlPf_80[] = {
 constexpr IlPf58 kIlPf58_80[] = {   // (rows 4 runs as 2 at 5+ columns, so the emitted 0x34 cells are written 0x32)
     {14, {{0x31, 0x42, 0x32, 0x32, 0x32}, {0x31, 0x31, 0x32, 0x32, 0x32}, {0x31, 0x31, 0x02, 0x32, 0x02}, {0x31, 0x31, 0x31, 0x31, 0x31}}},   // Q6_K
 };
+// RTX 3090 (sm_86) P1/P2 Q6_K hoisted-load + 2-insn exact __vsubss4 table (STRATA_MMVQ_IL_PF=1), bitwise verified:
+constexpr IlPf kIlPf_86[] = {
+    {14, {{0x00, 0x32, 0x42, 0x42, 0x42}, {0x31, 0x32, 0x32, 0x04, 0x32}, {0x31, 0x32, 0x04, 0x04, 0x04}}},   // Q6_K
+};
+constexpr IlPf58 kIlPf58_86[] = {   // (rows 4 runs as 2 at 5+ columns)
+    {14, {{0x00, 0x32, 0x31, 0x32, 0x31}, {0x00, 0x32, 0x32, 0x31, 0x32}, {0x00, 0x32, 0x02, 0x02, 0x41}, {0x00, 0x32, 0x02, 0x02, 0x02}}},   // Q6_K
+};
 // Turing (sm_75): read off mmvq_il_parity --bench --emit-table on an RTX 2080 Ti 22 GB (SM 1650 MHz), the same 3% rule.
 // The plain multi-column kernels are bound by dp4a throughput on Turing from 2 columns on (IQ4_XS 2560x10240 at 4
 // columns 81.1 -> 37.4 us, the Q5_K head 1671 -> 1045 us); bitwise equal to native_mmvq.  No one-column table here:
@@ -3802,16 +3808,27 @@ constexpr IlRows58 kIlRows58_80[] = {   // CMP 170HX, as kIlRows_80
     {14, {{0, 0, 4, 2, 4}, {0, 0, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 0, 4, 2, 4}}},   // Q6_K
     {11, {{0, 0, 4, 2, 4}, {0, 0, 4, 1, 4}, {0, 0, 1, 1, 1}, {1, 1, 1, 1, 1}}},   // Q3_K
 };
+constexpr IlRows58 kIlRows58_86[] = {   // RTX 3090 (sm_86), measured by mmvq_il_parity --bench --emit-table
+    {23, {{0, 2, 2, 4, 2}, {0, 2, 4, 4, 4}, {0, 2, 4, 2, 4}, {1, 2, 1, 1, 1}}},   // IQ4_XS
+    {12, {{0, 4, 2, 2, 2}, {0, 2, 2, 4, 4}, {0, 4, 2, 4, 4}, {0, 4, 4, 4, 4}}},   // Q4_K
+    {13, {{0, 4, 4, 4, 4}, {0, 2, 4, 2, 4}, {0, 2, 4, 2, 2}, {0, 1, 2, 4, 2}}},   // Q5_K
+    {14, {{0, 2, 4, 4, 2}, {0, 4, 2, 1, 1}, {0, 4, 2, 2, 1}, {0, 2, 4, 2, 4}}},   // Q6_K
+    {11, {{0, 2, 2, 2, 4}, {0, 4, 4, 4, 4}, {0, 4, 4, 4, 1}, {0, 2, 4, 2, 2}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
+    {86, kIlRows58_86, sizeof(kIlRows58_86) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
 };
 // One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels (STRATA_MMVQ_IL_T1=0 turns this off).
 struct Il1Rows { int type; uint8_t r[5]; };
 constexpr Il1Rows kIl1Rows_86[] = {
-    {11, {0, 1, 1, 1, 1}},   // Q3_K: 2560x10240 60 -> 43 us, 6144x2560 30 -> 26 us on the A4000
+    {23, {0, 1, 1, 1, 1}},   // IQ4_XS (RTX 3090)
+    {12, {0, 0, 1, 0, 0}},   // Q4_K   (RTX 3090)
+    {14, {0, 0, 0, 0, 2}},   // Q6_K   (RTX 3090 head)
+    {11, {0, 1, 1, 1, 2}},   // Q3_K   (RTX 3090)
 };
 // Ada (sm_89): the RTX 4070 and the RTX 4080 runs gave the same one-column row (only Q3_K takes the interleaved kernel)
 constexpr Il1Rows kIl1Rows_89[] = {
@@ -3953,14 +3970,25 @@ int il_cc() {
 }
 int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
 int il_pf_table(int type, int ncols, int n_out) {
-    if (il_cc() != 80 || ncols < 2 || ncols > 8) return 0;   // only the CMP 170HX measured one
+    const int cc = il_cc();
+    if ((cc != 80 && cc != 86) || ncols < 2 || ncols > 8) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     if (ncols <= 4) {
-        for (const IlPf& t : kIlPf_80)
-            if (t.type == type) return t.v[ncols - 2][cls];
+        if (cc == 86) {
+            for (const IlPf& t : kIlPf_86)
+                if (t.type == type) return t.v[ncols - 2][cls];
+        } else {
+            for (const IlPf& t : kIlPf_80)
+                if (t.type == type) return t.v[ncols - 2][cls];
+        }
     } else {
-        for (const IlPf58& t : kIlPf58_80)
-            if (t.type == type) return t.v[ncols - 5][cls];
+        if (cc == 86) {
+            for (const IlPf58& t : kIlPf58_86)
+                if (t.type == type) return t.v[ncols - 5][cls];
+        } else {
+            for (const IlPf58& t : kIlPf58_80)
+                if (t.type == type) return t.v[ncols - 5][cls];
+        }
     }
     return 0;
 }

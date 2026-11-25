@@ -813,6 +813,8 @@ Verifier::~Verifier() {
     if (prof_pin_) cudaFreeHost(prof_pin_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
+    if (ev_pcie_fork_) cudaEventDestroy(ev_pcie_fork_);
+    if (ev_pcie_join_) cudaEventDestroy(ev_pcie_join_);
     for (cudaStream_t s : df_side_)
         if (s) cudaStreamDestroy(s);
     if (df_fork_) cudaEventDestroy(df_fork_);
@@ -1349,7 +1351,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_pcie_fork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_pcie_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: event create failed";
         return false;
     }
@@ -2675,19 +2679,46 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         } else {
             strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool, 3 = hybrid device hits + PCIe), pcie_mode=%ld, remote_opt=%ld", (long) (hybrid_hits ? 3 : device_plan_), (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
+            bool pcie_staged_async = false;
             if (hybrid_hits) {
                 // Hybrid on-device VRAM hits + PCIe assist: launch VRAM hits IMMEDIATELY from vram_plan_ (zero flagA wait!)
-                // while the host concurrently plans misses, DMAs the PCIe share, and starts CPU experts.
+                // while the host concurrently plans misses and runs CPU experts.
+                // STRATA_PCIE_OVERLAP=1 (pcie_mode == 2): also fork waitB + plan copy + fetch_blobs + rebase_ptrs onto
+                // copy_ concurrently with VRAM hits inside the CUDA graph, hiding PCIe fetch latency behind VRAM hits!
+                static const bool pcie_overlap = [] {
+                    const char* v = std::getenv("STRATA_PCIE_OVERLAP");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
                 int32_t* vpl = vram_plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
                 const int32_t* v_counts = vpl;
                 const int32_t* v_start = vpl + 4;
                 const int32_t* v_dst = v_start + capx + 1;
                 const int32_t* v_tok = v_dst + capx;
                 const unsigned long long* v_ptr = (const unsigned long long*) (vpl + ptr_off);
+                pcie_staged_async = pcie_overlap && sink_.pcie_mode == 2 && copy_ != nullptr &&
+                                    ev_pcie_fork_ != nullptr && ev_pcie_join_ != nullptr && m_bal_ == nullptr;
+                if (pcie_staged_async) {
+                    const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                    uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                    const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);
+                    cudaEventRecord(ev_pcie_fork_, cs);
+                    cudaStreamWaitEvent(copy_, ev_pcie_fork_, 0);
+                    if (fuse_wait_on() && !prof_on_) {
+                        wait_copy_i32_from_mapped(m_flagB_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, copy_);
+                    } else {
+                        wait_flag_ge(m_flagB_, ring, copy_);
+                        copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, copy_);
+                    }
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, copy_, p_dst2);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), copy_, p_dst2);
+                    cudaEventRecord(ev_pcie_join_, copy_);
+                }
                 stamp(l, 19, grp);
                 grouped_ex(v_ptr, v_start, v_counts, v_dst, v_tok, 0, hit_out, true);
                 stamp(l, 20, grp);
-                if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {
+                if (pcie_staged_async) {
+                    cudaStreamWaitEvent(cs, ev_pcie_join_, 0);
+                } else if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {
                     wait_copy_i32_from_mapped(m_flagB_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 } else {
                     if (m_bal_ != nullptr)
@@ -2720,7 +2751,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
                 else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
             }
-            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+            if (sink_.pcie_mode == 2 && !pcie_staged_async) {      // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
