@@ -3575,21 +3575,46 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     return row_bytes * std::size_t(n_out);
 }
 
-static int dense_i8_tc_min_t() {
-    static const int v = [] {
+static bool dense_i8_tc_use_for(int ggml_type, int ncols, int n_out) {
+    if (ncols < 2 || ncols > 16 || !dense_i8_tc_type_ok(ggml_type) || !dense_i8_tc_decode_enabled()) {
+        return false;
+    }
+    static const int env_min_t = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 0;
     }();
-    return v;
+    if (env_min_t > 0) {
+        return n_out >= 512 && ncols >= env_min_t;
+    }
+    static const int env_tc = [] {
+        const char* e = std::getenv("STRATA_DENSE_I8_TC");
+        return (e != nullptr && e[0] != '\0') ? std::atoi(e) : -1;
+    }();
+    // Unset STRATA_DENSE_I8_TC preserves bitwise T<=8 parity for unit tests (TC engages at T>=9).
+    if (env_tc <= 0) {
+        return n_out >= 1024 && ncols >= 9;
+    }
+    // STRATA_DENSE_I8_TC=1: measured sm_86 cold-L2 optimal crossover per quant type.
+    switch (ggml_type) {
+        case 20:  // IQ4_NL (shexp_down): 1.35x-2.60x faster at every T>=2
+        case 8:   // Q8_0 (shexp_down):   1.22x-2.11x faster at every T>=2
+            return n_out >= 512 && ncols >= 2;
+        case 23:  // IQ4_XS: beats mmvq_il at T>=4 for n_out>=6144 (lm_head/qkv/q/gate) and T>=5 for all n_out>=512
+            return (n_out >= 6144 && ncols >= 4) || (n_out >= 512 && ncols >= 5);
+        case 21:  // IQ3_S: beats iq_mmvq at T>=6 (1.10x-1.47x)
+            return n_out >= 2048 && ncols >= 6;
+        case 14:  // Q6_K: beats mmvq_il at T>=8
+            return n_out >= 1024 && ncols >= 8;
+        default:  // Q4_K, Q5_K
+            return n_out >= 1024 && ncols >= 5;
+    }
 }
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
-    // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
-    // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
-    // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
-    if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
-        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
+    // Clean-room MIT zero-sync INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
+    // Evaluates T in [2..16] in a single streaming Tensor Core pass using mma.m16n8k32/k16.
+    if (dense_i8_tc_use_for(ggml_type, ncols, n_out)) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;
@@ -4028,10 +4053,9 @@ bool il_arch_ok() {
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
-    // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
-    // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
-    if (g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
-        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
+    // When zero-sync INT8 Tensor Core dense GEMM covers this shape, decline native_mmvq_il so callers skip the
+    // redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
+    if (g_tune_rows == 0 && dense_i8_tc_use_for(ggml_type, ncols, n_out)) {
         return false;
     }
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&

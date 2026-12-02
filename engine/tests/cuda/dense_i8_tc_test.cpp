@@ -76,6 +76,26 @@ void fill_weights(int ggml_type, int n_in, int n_out, std::vector<uint8_t>& buf,
                 p[208] = (uint8_t) (d & 0xffu); p[209] = (uint8_t) (d >> 8);
             }
         }
+    } else if (ggml_type == 20) {
+        const int nb = n_in / 32;
+        for (int r = 0; r < n_out; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* p = buf.data() + ((size_t) r * nb + b) * 18u;
+                const uint16_t d = __half_as_ushort(__float2half_rn(0.002f + 0.004f * ((float) (rng() & 255) / 255.0f)));
+                p[0] = (uint8_t) (d & 0xffu); p[1] = (uint8_t) (d >> 8);
+                for (int j = 2; j < 18; ++j) p[j] = (uint8_t) (rng() & 0xffu);
+            }
+        }
+    } else if (ggml_type == 21) {
+        const int nsb = n_in / 256;
+        for (int r = 0; r < n_out; ++r) {
+            for (int sb = 0; sb < nsb; ++sb) {
+                uint8_t* p = buf.data() + ((size_t) r * nsb + sb) * 110u;
+                const uint16_t d = __half_as_ushort(__float2half_rn(0.002f + 0.003f * ((float) (rng() & 255) / 255.0f)));
+                p[0] = (uint8_t) (d & 0xffu); p[1] = (uint8_t) (d >> 8);
+                for (int j = 2; j < 110; ++j) p[j] = (uint8_t) (rng() & 0xffu);
+            }
+        }
     } else if (ggml_type == 23) {
         const int nsb = n_in / 256;
         for (int r = 0; r < n_out; ++r) {
@@ -270,11 +290,16 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&s), "stream");
 
     const std::pair<int, const char*> types[] = {
-        {8, "Q8_0"}, {12, "Q4_K"}, {13, "Q5_K"}, {14, "Q6_K"}, {23, "IQ4_XS"}
+        {8, "Q8_0"}, {12, "Q4_K"}, {13, "Q5_K"}, {14, "Q6_K"}, {20, "IQ4_NL"}, {23, "IQ4_XS"}
     };
     for (auto [ty, nm] : types) {
         test_decode_type(ty, nm, 2560, 8192, bench, s);
     }
+    // Validate IQ3_S (decode only) and K=640 (shexp_down) formats!
+    test_decode_type(21, "IQ3_S", 2560, 6144, false, s);
+    test_decode_type(21, "IQ3_S_6144", 6144, 2560, false, s);
+    test_decode_type(20, "IQ4_NL_640", 640, 2560, false, s);
+    test_decode_type(8, "Q8_0_640", 640, 2560, false, s);
     for (auto [ty, nm] : types) {
         test_prefill_type(ty, nm, 2560, 8192, bench ? 2048 : 131, bench, s);
     }
