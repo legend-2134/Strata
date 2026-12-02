@@ -1438,7 +1438,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (all_resident_ || device_plan_ || device_hits_ || hybrid_dev_hits_) {
         bool ok2 = true;
-        if (device_plan_)
+        if (device_plan_ || hybrid_dev_hits_)
             ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
         if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
             ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
@@ -2488,11 +2488,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (rs_on_ && G == 1 && n <= 16 && T <= 16)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
-        if (tail_renorm_env && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&
-            strata::core::tail_skip_rank() > 0) {
+        const bool tail_renorm_on = tail_renorm_env && !ar_on() && !batch_rec_ && remote_opt_ == nullptr &&
+                                    hits_.d_res != nullptr && strata::core::tail_skip_rank() > 0;
+        if (tail_renorm_on) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
+        const uint32_t ring_pre = (uint32_t) ((l - lb_) * G + grp + 1);
+        const bool hybrid_skip_on = hybrid_hits && skip_ != nullptr && !prof_on_ && m_bal_ == nullptr &&
+                                    remote_opt_ == nullptr && !always_publish_ && G == 1 && l > lb_ &&
+                                    dec_batch && fuse_hits_on() && fuse_rows_on() && fuse_wait_on() &&
+                                    native_moe_combine_enabled() && n >= 1 && n <= 8 &&
+                                    native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
         if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -2505,16 +2512,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             else if (hybrid_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                   vram_plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+                                   vram_plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs,
+                                   hybrid_skip_on ? (skip_ + grp) : nullptr, ring_pre,
+                                   tail_renorm_on ? strata::core::tail_skip_rank() : 0);
             else if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
-                              (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                              ring_pre, cs);
 #if defined(STRATA_USE_HIP)
             if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
                 doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, ring_pre, cs);
             else
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
@@ -2525,7 +2534,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             else {
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
-                                     m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+                                     m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs,
+                                     hybrid_skip_on ? m_flag_ : nullptr, hybrid_skip_on ? (ring_pre - 1u) : 0u,
+                                     hybrid_skip_on ? (skip_ + grp) : nullptr, ring_pre);
             }
             if (sh_fork_late) {
                 note_prio_fork(cs);
@@ -2680,11 +2691,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else {
             strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool, 3 = hybrid device hits + PCIe), pcie_mode=%ld, remote_opt=%ld", (long) (hybrid_hits ? 3 : device_plan_), (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
             bool pcie_staged_async = false;
+            const bool hybrid_skip_on = hybrid_hits && skip_ != nullptr && !prof_on_ && m_bal_ == nullptr &&
+                                        remote_opt_ == nullptr && !always_publish_ && G == 1 && l > lb_ &&
+                                        dec_batch && fuse_hits_on() && fuse_rows_on() && fuse_wait_on() &&
+                                        native_moe_combine_enabled() && n >= 1 && n <= 8 &&
+                                        native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             if (hybrid_hits) {
                 // Hybrid on-device VRAM hits + PCIe assist: launch VRAM hits IMMEDIATELY from vram_plan_ (zero flagA wait!)
                 // while the host concurrently plans misses and runs CPU experts.
                 // STRATA_PCIE_OVERLAP=1 (pcie_mode == 2): also fork waitB + plan copy + fetch_blobs + rebase_ptrs onto
                 // copy_ concurrently with VRAM hits inside the CUDA graph, hiding PCIe fetch latency behind VRAM hits!
+                // Round 3 sm_86: when hybrid_skip_on and *skip == ring (zero real misses), bypass m_flagB_ / m_flag_ spins
+                // and PCIe plan copy completely (~85-92% of layers on Swift 1.5 IQ2_XS!).
                 static const bool pcie_overlap = [] {
                     const char* v = std::getenv("STRATA_PCIE_OVERLAP");
                     return v != nullptr && std::atoi(v) != 0;
@@ -2703,7 +2721,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);
                     cudaEventRecord(ev_pcie_fork_, cs);
                     cudaStreamWaitEvent(copy_, ev_pcie_fork_, 0);
-                    if (fuse_wait_on() && !prof_on_) {
+                    if (hybrid_skip_on && fuse_wait_on()) {
+                        wait_copy_i32_from_mapped_or_skip(m_flagB_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_,
+                                                          plan_i32_, skip_ + grp, vpl, capx, copy_);
+                    } else if (fuse_wait_on() && !prof_on_) {
                         wait_copy_i32_from_mapped(m_flagB_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, copy_);
                     } else {
                         wait_flag_ge(m_flagB_, ring, copy_);
@@ -2718,6 +2739,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 20, grp);
                 if (pcie_staged_async) {
                     cudaStreamWaitEvent(cs, ev_pcie_join_, 0);
+                } else if (hybrid_skip_on && fuse_wait_on()) {
+                    wait_copy_i32_from_mapped_or_skip(m_flagB_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_,
+                                                      plan_i32_, skip_ + grp, vpl, capx, cs);
                 } else if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {
                     wait_copy_i32_from_mapped(m_flagB_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 } else {
@@ -2774,6 +2798,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
+            // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
+            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n >= 1 &&
+                              native_moe_combine_enabled() && n <= 8 &&
+                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
@@ -2789,19 +2817,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 23, grp);
                 if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
                     remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
-                else if (fuse_rows)   // the wait folded into the copy's blocks
+                else if (fuse_rows)   // the wait folded into the copy's blocks (and skipped completely when hybrid_skip_on && *skip == ring!)
                     copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                                p_dst, p_counts + 1, cs);
+                                                p_dst, p_counts + 1, cs,
+                                                hybrid_skip_on ? (skip_ + grp) : nullptr,
+                                                hits_in_combine);
                 else if (dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
                     copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
                                           p_dst, p_counts + 1, cs);
                 else
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
-            // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
-                              native_moe_combine_enabled() && n <= 8 &&
-                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }

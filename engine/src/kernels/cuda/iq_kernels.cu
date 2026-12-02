@@ -6049,7 +6049,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD>
+template<int TD, int NT = LDS_NT>
 __global__ void __launch_bounds__(256, 4) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -6057,7 +6057,7 @@ __global__ void __launch_bounds__(256, 4) native_down_lds_kernel(const unsigned 
                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                               float* __restrict__ out) {
     using F = Fmt<TD>;
-    extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
+    extern __shared__ int sh_raw[];   // NT entries x hb blocks of q8_1
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -6070,15 +6070,15 @@ __global__ void __launch_bounds__(256, 4) native_down_lds_kernel(const unsigned 
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     const bool use_sub8 = kDownSplit && (n_items == 40 || n_items == 20);
     // Bank-conflict-free staged planes + simultaneous 2-row ILP for IQ4_NL (TD == 20) and Q2_0 (TD == 42) at hb == 20:
-    // same 2,880 B shared memory footprint as raw block_q8_1, halves LDS loads and ds conversions, 100% bitwise equal to v1!
+    // same 2,880 B (NT=4) / 5,760 B (NT=8) shared memory footprint as raw block_q8_1, 100% bitwise equal to v1!
     constexpr bool kEdD20 = (TD == 20);
     constexpr bool kEdD42 = (TD == 42);
     const bool use_ed_d20 = kEdD20 && hb == ED_HB && n_items == 40;
     const bool use_ed_d42 = kEdD42 && hb == ED_HB && n_items == 20;
     int4* s_u20 = reinterpret_cast<int4*>(sh_raw);
-    float* s_ds20 = reinterpret_cast<float*>(s_u20 + LDS_NT * 2 * ED_HB);
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    float* s_ds20 = reinterpret_cast<float*>(s_u20 + NT * 2 * ED_HB);
+    for (int c0 = e0; c0 < e1; c0 += NT) {
+        const int cn = min(NT, e1 - c0);
         __syncthreads();
         if (use_ed_d20) {
             for (int c = 0; c < cn; ++c) ed_stage_entry<ED_HB, false>(s_u20, s_ds20, c, hq + (size_t) (c0 + c) * hb, tid);
@@ -6118,7 +6118,11 @@ __global__ void __launch_bounds__(256, 4) native_down_lds_kernel(const unsigned 
                         case 1: pass_ed20(std::integral_constant<int, 1>{}); break;
                         case 2: pass_ed20(std::integral_constant<int, 2>{}); break;
                         case 3: pass_ed20(std::integral_constant<int, 3>{}); break;
-                        default: pass_ed20(std::integral_constant<int, 4>{}); break;
+                        case 4: pass_ed20(std::integral_constant<int, 4>{}); break;
+                        case 5: if constexpr (NT >= 5) pass_ed20(std::integral_constant<int, 5>{}); break;
+                        case 6: if constexpr (NT >= 6) pass_ed20(std::integral_constant<int, 6>{}); break;
+                        case 7: if constexpr (NT >= 7) pass_ed20(std::integral_constant<int, 7>{}); break;
+                        default: if constexpr (NT >= 8) pass_ed20(std::integral_constant<int, 8>{}); else pass_ed20(std::integral_constant<int, 4>{}); break;
                     }
                 }
             }
@@ -6153,7 +6157,11 @@ __global__ void __launch_bounds__(256, 4) native_down_lds_kernel(const unsigned 
                         case 1: pass_ed42(std::integral_constant<int, 1>{}); break;
                         case 2: pass_ed42(std::integral_constant<int, 2>{}); break;
                         case 3: pass_ed42(std::integral_constant<int, 3>{}); break;
-                        default: pass_ed42(std::integral_constant<int, 4>{}); break;
+                        case 4: pass_ed42(std::integral_constant<int, 4>{}); break;
+                        case 5: if constexpr (NT >= 5) pass_ed42(std::integral_constant<int, 5>{}); break;
+                        case 6: if constexpr (NT >= 6) pass_ed42(std::integral_constant<int, 6>{}); break;
+                        case 7: if constexpr (NT >= 7) pass_ed42(std::integral_constant<int, 7>{}); break;
+                        default: if constexpr (NT >= 8) pass_ed42(std::integral_constant<int, 8>{}); else pass_ed42(std::integral_constant<int, 4>{}); break;
                     }
                 }
             }
@@ -6202,7 +6210,11 @@ __global__ void __launch_bounds__(256, 4) native_down_lds_kernel(const unsigned 
                     case 1: pass8(std::integral_constant<int, 1>{}); break;
                     case 2: pass8(std::integral_constant<int, 2>{}); break;
                     case 3: pass8(std::integral_constant<int, 3>{}); break;
-                    default: pass8(std::integral_constant<int, 4>{}); break;
+                    case 4: pass8(std::integral_constant<int, 4>{}); break;
+                    case 5: if constexpr (NT >= 5) pass8(std::integral_constant<int, 5>{}); break;
+                    case 6: if constexpr (NT >= 6) pass8(std::integral_constant<int, 6>{}); break;
+                    case 7: if constexpr (NT >= 7) pass8(std::integral_constant<int, 7>{}); break;
+                    default: if constexpr (NT >= 8) pass8(std::integral_constant<int, 8>{}); else pass8(std::integral_constant<int, 4>{}); break;
                 }
             }
             continue;
@@ -6254,7 +6266,11 @@ __global__ void __launch_bounds__(256, 4) native_down_lds_kernel(const unsigned 
                 case 1: pass(std::integral_constant<int, 1>{}); break;
                 case 2: pass(std::integral_constant<int, 2>{}); break;
                 case 3: pass(std::integral_constant<int, 3>{}); break;
-                default: pass(std::integral_constant<int, 4>{}); break;
+                case 4: pass(std::integral_constant<int, 4>{}); break;
+                case 5: if constexpr (NT >= 5) pass(std::integral_constant<int, 5>{}); break;
+                case 6: if constexpr (NT >= 6) pass(std::integral_constant<int, 6>{}); break;
+                case 7: if constexpr (NT >= 7) pass(std::integral_constant<int, 7>{}); break;
+                default: if constexpr (NT >= 8) pass(std::integral_constant<int, 8>{}); else pass(std::integral_constant<int, 4>{}); break;
             }
         }
     }
@@ -6266,8 +6282,8 @@ __global__ void __launch_bounds__(256, 4) native_down_lds_kernel(const unsigned 
 // bitwise the separate kernels' hq, two launches fewer per call.
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports Q4_K (12), Q5_K (13), and NVFP4 (40) with exact tail scales in addition to IQ*.
-template<int TG>
-__global__ void __launch_bounds__(256, 4) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
+template<int TG, int NT = LDS_NT>
+__global__ void __launch_bounds__(256, NT == 8 ? 3 : 4) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_tok,
@@ -6280,7 +6296,7 @@ __global__ void __launch_bounds__(256, 4) native_gu_fused_kernel(const unsigned 
     constexpr int kGridN = kHasGrid ? (TG == 22 ? 1024 : TG == 21 ? 1024 : (TG == 17 || TG == 18) ? 512 : 256) : 1;
     using GT = typename std::conditional<(TG == 16 || TG == 17 || TG == 22), uint64_t, uint32_t>::type;
     __shared__ GT sgrid[kGridN];
-    __shared__ float res[LDS_NT][64];
+    __shared__ float res[NT][64];
     extern __shared__ int sx_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
@@ -6305,17 +6321,17 @@ __global__ void __launch_bounds__(256, 4) native_gu_fused_kernel(const unsigned 
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int r0 = blockIdx.x * 32;
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
-    // Bank-conflict-free 16-byte activation staging (same 11,520 B smem as raw block_q8_1) for IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S at n_embd=2560:
+    // Bank-conflict-free 16-byte activation staging (same 11,520 B / 23,040 B smem as raw block_q8_1) for IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S at n_embd=2560:
     // loads u[8] with two LDS.128 instead of nine bank-conflicted LDS.32, shares u[8] across gate+up, bit-exact!
     constexpr bool kEdGu = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
     const bool use_ed_gu = kEdGu && xb == ED_XB && (nb * F::ipb == 80);
     int4* s_u = reinterpret_cast<int4*>(sx_raw);
-    float* s_ds = reinterpret_cast<float*>(s_u + LDS_NT * 2 * ED_XB);
+    float* s_ds = reinterpret_cast<float*>(s_u + NT * 2 * ED_XB);
     auto wrow = [&](int i) -> const uint8_t* {   // i < 32: gate row r0 + i, else up row r0 + i - 32
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += NT) {
+        const int cn = min(NT, e1 - c0);
         __syncthreads();
         if (use_ed_gu) {
             for (int j = 0; j < cn; ++j) ed_stage_entry<ED_XB, true>(s_u, s_ds, j, xq + (size_t) ent_tok[c0 + j] * ED_XB, tid);
@@ -6347,7 +6363,11 @@ __global__ void __launch_bounds__(256, 4) native_gu_fused_kernel(const unsigned 
                         case 1: pass_ed(std::integral_constant<int, 1>{}); break;
                         case 2: pass_ed(std::integral_constant<int, 2>{}); break;
                         case 3: pass_ed(std::integral_constant<int, 3>{}); break;
-                        default: pass_ed(std::integral_constant<int, 4>{}); break;
+                        case 4: pass_ed(std::integral_constant<int, 4>{}); break;
+                        case 5: if constexpr (NT >= 5) pass_ed(std::integral_constant<int, 5>{}); break;
+                        case 6: if constexpr (NT >= 6) pass_ed(std::integral_constant<int, 6>{}); break;
+                        case 7: if constexpr (NT >= 7) pass_ed(std::integral_constant<int, 7>{}); break;
+                        default: if constexpr (NT >= 8) pass_ed(std::integral_constant<int, 8>{}); else pass_ed(std::integral_constant<int, 4>{}); break;
                     }
                 }
             }
@@ -6381,7 +6401,11 @@ __global__ void __launch_bounds__(256, 4) native_gu_fused_kernel(const unsigned 
                     case 1: pass16(std::integral_constant<int, 1>{}); break;
                     case 2: pass16(std::integral_constant<int, 2>{}); break;
                     case 3: pass16(std::integral_constant<int, 3>{}); break;
-                    default: pass16(std::integral_constant<int, 4>{}); break;
+                    case 4: pass16(std::integral_constant<int, 4>{}); break;
+                    case 5: if constexpr (NT >= 5) pass16(std::integral_constant<int, 5>{}); break;
+                    case 6: if constexpr (NT >= 6) pass16(std::integral_constant<int, 6>{}); break;
+                    case 7: if constexpr (NT >= 7) pass16(std::integral_constant<int, 7>{}); break;
+                    default: if constexpr (NT >= 8) pass16(std::integral_constant<int, 8>{}); else pass16(std::integral_constant<int, 4>{}); break;
                 }
             }
         } else {
@@ -6428,7 +6452,11 @@ __global__ void __launch_bounds__(256, 4) native_gu_fused_kernel(const unsigned 
                     case 1: pass(std::integral_constant<int, 1>{}); break;
                     case 2: pass(std::integral_constant<int, 2>{}); break;
                     case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
+                    case 4: pass(std::integral_constant<int, 4>{}); break;
+                    case 5: if constexpr (NT >= 5) pass(std::integral_constant<int, 5>{}); break;
+                    case 6: if constexpr (NT >= 6) pass(std::integral_constant<int, 6>{}); break;
+                    case 7: if constexpr (NT >= 7) pass(std::integral_constant<int, 7>{}); break;
+                    default: if constexpr (NT >= 8) pass(std::integral_constant<int, 8>{}); else pass(std::integral_constant<int, 4>{}); break;
                 }
             }
         }
@@ -6936,10 +6964,26 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                           L.n_ff % 32 == 0;
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        // Round 3 sm_86: when a window has >4 tokens (cap_entries > 40, or T>=5 in native_expert_bench where cap_entries = G*T > 4*G),
+        // launch NT=8 so hot experts hit by 5..8 tokens run in ONE single weight pass (no 2x HBM reload cliff!).
+        const bool use_nt8_gu = (cap_groups == cap_entries ? (cap_entries > 40) : (cap_entries > 4 * cap_groups)) && (L.n_embd <= 2560);
+        const size_t sh4 = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         auto launch_gu_fused = [&]<int TG>() {
-            // Keep default Ampere L1/smem carveout on native_gu_fused_kernel: shrinking L1 to 28 KB hurts T>=5 multi-pass weight reuse!
-            native_gu_fused_kernel<TG><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            if (use_nt8_gu) {
+#if !defined(__HIPCC__)
+                static const bool carved8 = [] {
+                    (void) cudaFuncSetAttribute(native_gu_fused_kernel<TG, 8>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                cudaSharedmemCarveoutMaxShared);
+                    return true;
+                }();
+                (void) carved8;
+#endif
+                native_gu_fused_kernel<TG, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            } else {
+                native_gu_fused_kernel<TG, 4><<<gl, 256, sh4, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            }
         };
         switch (L.gu_type) {
             case 12: launch_gu_fused.template operator()<12>(); break;
@@ -7074,18 +7118,33 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool lds_down_ok = L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d));
     if ((em0d == 7 || em0d == 8 || em0d == 9) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        const bool use_nt8_down = (cap_groups == cap_entries ? (cap_entries > 40) : (cap_entries > 4 * cap_groups)) && (L.n_ff <= 1024);
+        const size_t sh4 = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        const size_t sh8 = (size_t) 8 * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         auto launch_down_lds = [&]<int TD>() {
+            if (use_nt8_down) {
 #if !defined(__HIPCC__)
-            static const bool carved = [] {
-                (void) cudaFuncSetAttribute(native_down_lds_kernel<TD>,
-                                            cudaFuncAttributePreferredSharedMemoryCarveout,
-                                            cudaSharedmemCarveoutMaxShared);
-                return true;
-            }();
-            (void) carved;
+                static const bool carved8 = [] {
+                    (void) cudaFuncSetAttribute(native_down_lds_kernel<TD, 8>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                cudaSharedmemCarveoutMaxShared);
+                    return true;
+                }();
+                (void) carved8;
 #endif
-            native_down_lds_kernel<TD><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                native_down_lds_kernel<TD, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            } else {
+#if !defined(__HIPCC__)
+                static const bool carved = [] {
+                    (void) cudaFuncSetAttribute(native_down_lds_kernel<TD, 4>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                cudaSharedmemCarveoutMaxShared);
+                    return true;
+                }();
+                (void) carved;
+#endif
+                native_down_lds_kernel<TD, 4><<<gl, 256, sh4, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            }
         };
         if (L.d_type == 20) launch_down_lds.template operator()<20>();
         else if (L.d_type == 40) launch_down_lds.template operator()<40>();

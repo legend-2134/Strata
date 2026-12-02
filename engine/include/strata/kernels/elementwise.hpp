@@ -111,7 +111,8 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
 /// copy_rows_from_mapped after spinning on *flag >= value (every block's thread 0 polls the mapped flag; the
 /// wait_flag_ge launch it replaces is one dependent kernel node, ~2.4 us on a gfx1201 graph).
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
-                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream);
+                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream,
+                                 const uint32_t* skip = nullptr, bool skip_zero_hits = false);
 
 /// Plan v0.3 P3: the doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
 /// (k each) into the mapped host regions, fences, and increments the mapped sequence number - replacing three
@@ -123,7 +124,9 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
                             float* x_out, int32_t* ids_out, float* weights_out, uint32_t* d_seq, uint32_t value,
                             void* stream);
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
-                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
+                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream,
+                          const uint32_t* prev_flag = nullptr, uint32_t prev_val = 0,
+                          const uint32_t* skip = nullptr, uint32_t skip_ring = 0);
 /// SYCL: publishes launched or recorded while `on` store the payload with plain stores instead of uncached ones, for
 /// a caller that reads the payload only after the publishing kernel has ended (the stepped verify window).
 void doorbell_plain_payload(bool on);

@@ -237,24 +237,28 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
 __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
                                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
-                                             const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0) {
+                                             const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0,
+                                             const volatile uint32_t* skip = nullptr, bool skip_zero_hits = false) {
+    if (skip != nullptr && *skip == wait_value) return;   // zero-miss fast path: zero flag spin, zero PCIe copy, zero memset!
     const int row = blockIdx.x;
     __shared__ int hit;
     if (threadIdx.x == 0) {
-        if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
-            while (*wait_flag < wait_value) strata_spin_pause();
-            __threadfence_system();
-        }
         int h = 0;
         const int c = *count;
         for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
         hit = h;
+        if (wait_flag != nullptr && !(skip_zero_hits && h)) {   // only CPU-miss blocks (or legacy non-fused combine) wait on m_flag_!
+            while (*wait_flag < wait_value) strata_spin_pause();
+            __threadfence_system();
+        }
     }
     __syncthreads();
-    float4* d = dst + (int64_t) row * row4;
     if (hit) {
+        if (skip_zero_hits) return;   // combine_k10_vec4_hits never reads parts4 on hit rows!
+        float4* d = dst + (int64_t) row * row4;
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
+        float4* d = dst + (int64_t) row * row4;
         const volatile float4* sr = src + (int64_t) row * row4;
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(sr)[i];
     }
@@ -287,14 +291,16 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
                                                                                   width / 4, hit_rows, count);
 }
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
-                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
+                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream,
+                                 const uint32_t* skip, bool skip_zero_hits) {
     if (rows <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
         std::fprintf(stderr, "copy_rows_from_mapped_after: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
-        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
+        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value,
+        (const volatile uint32_t*) skip, skip_zero_hits);
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -328,12 +334,19 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
 
 __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                             const int32_t* __restrict__ d_res, int n_expert, int n, int k,
-                                            float* x_out, int32_t* ids_out, uint32_t* seq) {
+                                            float* x_out, int32_t* ids_out, uint32_t* seq,
+                                            const volatile uint32_t* prev_flag = nullptr, uint32_t prev_val = 0,
+                                            const volatile uint32_t* skip = nullptr, uint32_t skip_ring = 0) {
+    if (threadIdx.x == 0 && prev_flag != nullptr && prev_val > 0u) {
+        while (*prev_flag < prev_val) strata_spin_pause();
+    }
+    __syncthreads();
+    const bool zero_real_miss = (skip != nullptr && *skip == skip_ring);
     int any_miss = 0;
     if ((int) threadIdx.x < k) {
         const int32_t id = ids[threadIdx.x];
         ids_out[threadIdx.x] = id;
-        if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
+        if (!zero_real_miss && (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0)) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
@@ -383,10 +396,12 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 }
 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
-                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
+                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream,
+                          const uint32_t* prev_flag, uint32_t prev_val, const uint32_t* skip, uint32_t skip_ring) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish_res: k too large\n"); std::exit(1); }
-    doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
-                                                                        x_out, ids_out, d_seq);
+    doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
+        x, ids, d_res, n_expert, (int) n, (int) k, x_out, ids_out, d_seq, (const volatile uint32_t*) prev_flag, prev_val,
+        (const volatile uint32_t*) skip, skip_ring);
     check_launch("doorbell_publish_res");
 }
 

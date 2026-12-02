@@ -1559,12 +1559,17 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
                                                                 const int32_t* __restrict__ res, int n_expert,
                                                                 const uint8_t* cache_base,
                                                                 const unsigned long long* slot_off, long long blob,
-                                                                int32_t* __restrict__ pl, long long capx) {
+                                                                int32_t* __restrict__ pl, long long capx,
+                                                                uint32_t* skip = nullptr, uint32_t ring = 0,
+                                                                int tail_rank = 0) {
     constexpr int NW = NT / 32;
     __shared__ int32_t s_ids[NT];
+    __shared__ int32_t s_raw[NT];
     __shared__ int32_t s_excl[NT];
     __shared__ int32_t s_wsum[NW];
+    __shared__ int s_real_miss;
     const int tid = threadIdx.x;
+    if (tid == 0) s_real_miss = 0;
 
     int32_t eid = -1;
     int32_t slot = -1;
@@ -1572,10 +1577,27 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
         eid = ids[tid];
         slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
         s_ids[tid] = slot >= 0 ? eid : -1;
+        s_raw[tid] = eid;
     } else {
         s_ids[tid] = -1;
+        s_raw[tid] = -1;
     }
     __syncthreads();
+
+    if (skip != nullptr && tid < n && slot < 0) {
+        bool real_miss = true;
+        if (tail_rank > 0 && eid >= 0 && eid < n_expert) {
+            int min_r = k;
+            for (int j = 0; j < n; ++j) {
+                if (s_raw[j] == eid) {
+                    const int rj = j % k;
+                    if (rj < min_r) min_r = rj;
+                }
+            }
+            if (min_r >= tail_rank) real_miss = false;
+        }
+        if (real_miss) atomicOr(&s_real_miss, 1);
+    }
 
     int first_j = tid;
     int rank_in_group = 0;
@@ -1646,6 +1668,10 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
         counts[0] = groups;
         counts[1] = entries;
         counts[2] = 0;
+        if (skip != nullptr) {
+            __threadfence();
+            *skip = (s_real_miss == 0) ? ring : 0u;
+        }
     }
 }
 
@@ -1799,18 +1825,18 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
 }
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                        long long capx, void* stream) {
+                        long long capx, void* stream, uint32_t* skip, uint32_t ring, int tail_rank) {
     if (n_entries > kResidentPlanNarrow) {
         if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
             resident_hits_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(
-                ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
+                ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, tail_rank);
         else {
             std::fprintf(stderr, "resident_hits_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
             std::exit(1);
         }
     } else {
         resident_hits_plan_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(
-            ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
+            ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, tail_rank);
     }
     check("resident_hits_plan");
 }
@@ -1862,11 +1888,40 @@ __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t val
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
+__global__ void wait_copy_i32_or_skip_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
+                                             const volatile int32_t* src, int n, const volatile uint32_t* skip,
+                                             const int32_t* __restrict__ vpl, int capx) {
+    if (skip != nullptr && *skip == value) {
+        const int nh = vpl[1];
+        if (threadIdx.x == 0) {
+            dst[0] = vpl[0];
+            dst[1] = nh;
+            dst[2] = 0;   // zero PCIe blobs -> fetch_blobs / rebase_ptrs / PCIe grouped experts all no-op!
+        }
+        const int32_t* v_dst = vpl + 4 + capx + 1;
+        int32_t* p_dst = dst + 4 + capx + 1;
+        for (int i = threadIdx.x; i < nh; i += blockDim.x) p_dst[i] = v_dst[i];
+        return;
+    }
+    if (threadIdx.x == 0) {
+        while (*flag < value) strata_spin_pause();
+        __threadfence_system();
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream) {
     wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
     check("wait_copy_i32_from_mapped");
+}
+void wait_copy_i32_from_mapped_or_skip(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src,
+                                       int64_t n, const uint32_t* skip, const int32_t* vpl, int64_t capx,
+                                       void* stream) {
+    wait_copy_i32_or_skip_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n, skip, vpl,
+                                                                       (int) capx);
+    check("wait_copy_i32_from_mapped_or_skip");
 }
 
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {

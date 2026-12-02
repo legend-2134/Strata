@@ -144,7 +144,14 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
 /// hit_entries, 0}`), matching `expert_pool_dispatch_multi` when `fetches == 0` without waiting on `m_flagA_`/`m_flagB_`.
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                        long long capx, void* stream);
+                        long long capx, void* stream, uint32_t* skip = nullptr, uint32_t ring = 0,
+                        int tail_rank = 0);
+/// Wait on `*flag >= value` and copy `n` int32s from mapped `src` into `dst`, UNLESS `skip != nullptr && *skip == value`
+/// (zero-miss fast path in hybrid_hits: populates `dst` counts & hit `dst` indices locally in GPU L2 from `vpl` and sets
+/// `dst[2] = 0` so fetch_blobs / rebase_ptrs / PCIe grouped experts all no-op without ever waiting on host PCIe!).
+void wait_copy_i32_from_mapped_or_skip(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src,
+                                       int64_t n, const uint32_t* skip, const int32_t* vpl, int64_t capx,
+                                       void* stream);
 /// Opt-in `STRATA_ROUTE_TAIL_RENORM=1` (CUDA / HIP): zeroes routing weights of missed experts (`res_layer[e] < 0`)
 /// routed exclusively at rank >= `tail_rank` across the `n_tok` rows of the window, and rescales each row's remaining
 /// weights so their sum equals the row's original router weight sum.
