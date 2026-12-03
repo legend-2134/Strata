@@ -149,12 +149,17 @@ int main(int argc, char** argv) {
         cudaMemcpyAsync(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost, s);
         if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("layer %d: CUDA error\n", l); return 1; }
         size_t ndiff = 0;
-        double worst = 0;
-        for (size_t i = 0; i < ref.size(); ++i)
+        double worst = 0, max_abs = 0, sq_diff = 0, sq_ref = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            sq_ref += (double) ref[i] * ref[i];
             if (std::memcmp(&ref[i], &got[i], 4) != 0) {
                 ++ndiff;
-                worst = std::fmax(worst, std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6));
+                const double d = std::fabs((double) ref[i] - got[i]);
+                sq_diff += d * d;
+                max_abs = std::fmax(max_abs, d);
+                worst = std::fmax(worst, d / (std::fabs((double) ref[i]) + 1e-6));
             }
+        }
         auto time = [&](int m, int phase) {
             for (int i = 0; i < 10; ++i) run(m, phase);
             cudaEventRecord(e0, s);
@@ -180,7 +185,9 @@ int main(int argc, char** argv) {
                     mode, us[1][0], us[1][1], gu_b / us[1][1] / 1e3, us[1][2], d_b / us[1][2] / 1e3,
                     ndiff ? "DIFFERS" : "bitwise equal");
         if (ndiff) {
-            std::printf("          %zu of %zu outputs differ, worst rel %.2e\n", ndiff, ref.size(), worst);
+            const double rel_rms = std::sqrt(sq_diff / std::fmax(sq_ref, 1e-30));
+            std::printf("          %zu of %zu outputs differ, worst rel %.2e, max_abs %.2e, rel_rms %.2e\n",
+                        ndiff, ref.size(), worst, max_abs, rel_rms);
             ++failures;
         }
         K::native_expert_set_mode(-1, 0);

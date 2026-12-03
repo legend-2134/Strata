@@ -3601,12 +3601,12 @@ static bool dense_i8_tc_use_for(int ggml_type, int ncols, int n_out) {
             return n_out >= 512 && ncols >= 2;
         case 23:  // IQ4_XS: beats mmvq_il at T>=4 for n_out>=6144 (lm_head/qkv/q/gate) and T>=5 for all n_out>=512
             return (n_out >= 6144 && ncols >= 4) || (n_out >= 512 && ncols >= 5);
-        case 21:  // IQ3_S: beats iq_mmvq at T>=6 (1.10x-1.47x)
-            return n_out >= 2048 && ncols >= 6;
+        case 21:  // IQ3_S: beats iq_mmvq at T>=5 across all n_out>=512 (incl. shexp_up 2560->640)
+            return n_out >= 512 && ncols >= 5;
         case 14:  // Q6_K: beats mmvq_il at T>=8
             return n_out >= 1024 && ncols >= 8;
-        default:  // Q4_K, Q5_K
-            return n_out >= 1024 && ncols >= 5;
+        default:  // Q4_K, Q5_K: catch shexp_gate (n_out=640) at T>=9 (single-pass) and n_out>=1024 at T>=5
+            return (n_out >= 1024 && ncols >= 5) || (n_out >= 512 && ncols >= 9);
     }
 }
 

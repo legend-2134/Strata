@@ -1129,7 +1129,8 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
 }
 
 bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, std::string& err) {
-    if (n < 1 || n > kRows) { err = "dflash2: context_async rows out of range"; return false; }
+    if (n < 1) { err = "dflash2: context_async rows out of range"; return false; }
+    if (n > kRows) return context(taps, n, pos0, err);
     if (!context_wait(err)) return false;   // h_meta_ is read by the queued copy: the previous call must be done
     const OnDevice on_device(device_);
     for (int i = 0; i < (int) n; ++i) h_meta_[i] = (int32_t) (pos0 + i);
@@ -1160,7 +1161,32 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;
-    if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
+    if (n_new < 1) { err = "dflash2: draft rows out of range"; return false; }
+    if (n_new > kRows) {
+        // Wide lookup window (T > 8): ingest all n_new context rows in <=kRows chunks, then run the draft block.
+        const Clock::time_point t0 = Clock::now();
+        if (!context(taps, n_new, pos0, err)) return false;
+        const OnDevice on_device(device_);
+        const int64_t s = pos0 + n_new;
+        for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + n_new - 1); h_meta_[8 + i] = (int32_t) (s + i); }
+        h_meta_[16] = anchor;
+        h_meta_[18] = epoch_;
+        h_meta_[17] = (int32_t) s;
+        h_meta_[24] = anchor;
+        for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+        for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (timing_) cudaEventRecord(ev_a_, cs_);
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        if (!record_block(cs_, err)) return false;
+        if (timing_) cudaEventRecord(ev_b_, cs_);
+        (void) cudaStreamQuery(cs_);
+        launch_t0_ = t0;
+        launch_n_ = n_new;
+        launch_pos0_ = pos0;
+        launched_ = true;
+        return true;
+    }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
