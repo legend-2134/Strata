@@ -209,8 +209,13 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             long long r = -1;
             if (t < nh) {
                 const int cell = ids[c0 + t];
-                const long long page = (long long) p.page_table[cell / page_size];
-                r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                const int blk = cell / page_size;
+                const long long page = (long long) p.page_table[blk];
+                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                else if (p.cold_table != nullptr) {
+                    const long long cpage = (long long) p.cold_table[blk];
+                    if (cpage >= 0) r = -((cpage * n_kv_heads + kvh) * page_size + (cell % page_size)) - 2ll;
+                }
             }
             S.row[t] = r;
         }
@@ -226,8 +231,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const long long r = S.row[c];
                 uint4 lo = make_uint4(0, 0, 0, 0), hi = make_uint4(0, 0, 0, 0);
                 float d0 = 0.0f, d1 = 0.0f;
-                if (r >= 0) {
-                    const uint8_t* row_ptr = (kv == 0 ? p.k_q4 : p.v_q4) + r * 144ll;
+                if (r != -1) {
+                    const uint8_t* row_ptr = (r >= 0 ? (kv == 0 ? p.k_q4 : p.v_q4) + r * 144ll
+                                                     : (kv == 0 ? p.cold_k_q4 : p.cold_v_q4) + ((-r) - 2ll) * 144ll);
                     const uint4 w4 = __ldg(reinterpret_cast<const uint4*>(row_ptr) + b);
                     d0 = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + b * 2 + 0));
                     d1 = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + b * 2 + 1));

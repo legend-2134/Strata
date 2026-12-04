@@ -128,6 +128,10 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 void qsa_block_scores_fp8(const uint8_t* pooled_fp8, const uint16_t* pooled_scale, const float* dead,
                           const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                           const QsaShapes& s, float* scores, void* stream, int64_t active_blocks = -1);
+/// Phase 2 Guardrail #3: Lossless sm_80+ Tensor-Core (m16n8k16 FP16 MMA) FP8 E4M3fn prefill scorer.
+bool qsa_block_scores_fp8_tc(const uint8_t* pooled_fp8, const uint16_t* pooled_scale, const float* dead,
+                             const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                             const QsaShapes& s, float* scores, void* stream, int64_t active_blocks = -1);
 
 struct QsaScoreRowsFp8 {
     const uint8_t* pooled_fp8[8] = {};

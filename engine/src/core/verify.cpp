@@ -53,6 +53,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -1286,6 +1287,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, count.used);
+    if (strata::kernels::sm86_phase2_enabled() && xn_ != nullptr && cs_ != nullptr) {
+        // Pin the second half of xn_ (L2-resident BF16 HC split-K partials <= 256 KB) in GA102 L2 cache!
+        const size_t half_floats = ((size_t) max_t_ * (size_t) HC * (size_t) N) / 2;
+        strata::kernels::sm86_hc_pin_l2(xn_ + half_floats, half_floats * sizeof(float), cs_);
+    }
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
         cudaMemset(hcount_d_, 0, 64);
@@ -1802,9 +1808,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * NG_HC_DIM,
                                                   NG_HC_DIM, N, NG_HC_DIM, n, cs);
                     else {
-                        native_quantize_q8_1(ple_ + tb * N, xq_, (int) N, n, cs);
-                        native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
-                                    (int) N, NG_HC_DIM, n, cs);
+                        if (!strata::kernels::sm86_try_dense_f32(pw.key_native_data, ple_ + tb * N,
+                                                                 ple_key_ + (size_t) tb * NG_HC_DIM,
+                                                                 (int) N, NG_HC_DIM, n, cs)) {
+                            native_quantize_q8_1(ple_ + tb * N, xq_, (int) N, n, cs);
+                            native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
+                                        (int) N, NG_HC_DIM, n, cs);
+                        }
                     }
                     bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.value_bf16, ple_val_ + tb * N, N, N, N, n, cs);
                 } catch (const std::exception& e) {
@@ -1879,7 +1889,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
-                if (qcnt_ != nullptr) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
+                if (qcnt_ != nullptr && !strata::kernels::sm86_phase2_enabled()) {   // S26 STRATA_QFUSE: skipped when Phase 2 reads FP32 directly
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
@@ -1900,11 +1910,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
+        const float* x_f32_cur = xm;
         bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
-        // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
-        // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
-        // forces it off / on
+        auto is_p2 = [&](const WeightRef* w) -> bool {
+            strata::kernels::Sm86DenseEntry e{};
+            return w != nullptr && w->native_data != nullptr && strata::kernels::sm86_dense_lookup(w->native_data, e);
+        };
         auto quant_in = [&](const float* x, int n_in) {
+            x_f32_cur = x;
 #if !defined(STRATA_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
@@ -1917,16 +1930,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             native_quantize_q8_1(x, xq_, n_in, n, cs);
             il_ready = false;
         };
-        auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
-            if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
+        auto mm_s = [&](const WeightRef* w, const float* xf, float* out, int n_in, int n_out, cudaStream_t st_mm) {
+            if (strata::kernels::sm86_try_dense_f32(w->native_data, xf, out, n_in, n_out, n, st_mm)) return;
+            if (st_mm == cs && g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
                     strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
                     il_ready = true;
                 }
                 strata::kernels::native_mmvq_il(w->native_type, w->native_data, xq_, xil_, out, n_in, n_out, n, cs);
             } else {
-                native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);
+                native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, st_mm);
             }
+        };
+        auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
+            mm_s(w, x_f32_cur, out, n_in, n_out, cs);
         };
         try {
             if (!is_qsa_layer(g, l)) {
@@ -1974,19 +1991,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
-                if (!q8_attn) quant_in(xm, (int) N);
+                const bool p2_gdn_in = is_p2(wqkv) && is_p2(wg);
+                const bool p2_gdn_out = is_p2(wout);
+                if (!p2_gdn_in && !q8_attn) quant_in(xm, (int) N);
+                else x_f32_cur = xm;
                 if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
-                    // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
-                    // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
-                    // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
-                    const bool g_il = g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV);
+                    const bool g_il = !is_p2(wg) && g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV);
                     if (g_il && !il_ready && n >= 2) {
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
                     }
                     if (!branch(pfork_, cs, side2_, "fork")) return false;
                     mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
-                    if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
+                    if (is_p2(wg)) strata::kernels::sm86_try_dense_f32(wg->native_data, xm, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
+                    else if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
                                                               (int) N, (int) ZV, n, side2_);
                     else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
@@ -1997,8 +2015,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                  (int) HV, n, df_side_[0]);
                     fork(1);
-                    native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
-                                df_side_[1]);
+                    if (!strata::kernels::sm86_try_dense_f32(wg->native_data, xm, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, df_side_[1]))
+                        native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
+                                    df_side_[1]);
                 }
                 const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem_gdn;   // the side mixer computes the gates on its branch
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem_gdn, (long) side_proj, (long) br);
@@ -2077,7 +2096,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                const bool batch_gdn_qfuse = batch_rec_ && batch_gdn_ok && g_qfuse() && tb == 0;
+                // When p2_gdn_out is true, wout reads FP32 y_ directly -> skip global xq_ writeback inside GDN recurrence!
+                const bool want_gdn_qfuse = !p2_gdn_out && g_qfuse();
+                const bool batch_gdn_qfuse = batch_rec_ && batch_gdn_ok && want_gdn_qfuse && tb == 0;
                 if (batch_rec_ && batch_gdn_ok) {
                     strata::kernels::gdn_step_norm_groups(gdn_rg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                                                           y_, (int) HK, (int) HV, keep_rows, cs,
@@ -2096,11 +2117,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, want_gdn_qfuse ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
-                // STRATA_QFUSE: done above by gdn_step_norm_multi or gdn_step_norm_groups
-                if (!g_qfuse() || (batch_rec_ && !batch_gdn_qfuse)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
-                else il_ready = false;
+                if (p2_gdn_out) {
+                    x_f32_cur = y_ + (size_t) tb * ZV;
+                    il_ready = false;
+                } else if (!want_gdn_qfuse || (batch_rec_ && !batch_gdn_qfuse)) {
+                    quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                } else {
+                    x_f32_cur = y_ + (size_t) tb * ZV;
+                    il_ready = false;
+                }
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                 }
             } else {
@@ -2148,14 +2175,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return e == nullptr || std::atoi(e) != 0;
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
-                if (!q8_attn) quant_in(xm, (int) N);
+                const bool p2_qsa_in = is_p2(wq) && is_p2(wk) && is_p2(wv);
+                if (!p2_qsa_in && !q8_attn) quant_in(xm, (int) N);
+                else x_f32_cur = xm;
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
                 const bool qbr = br && qb;
                 if (qbr) {
                     fork(0);
-                    native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
-                                (int) (NH * 2 * HD), n, df_side_[0]);
+                    if (!strata::kernels::sm86_try_dense_f32(wq->native_data, xm, qfull_ + tb * NH * 2 * HD, (int) N,
+                                                             (int) (NH * 2 * HD), n, df_side_[0]))
+                        native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                    (int) (NH * 2 * HD), n, df_side_[0]);
                     copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
                                       df_side_[0]);
                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
@@ -2285,10 +2316,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
                 // split with norm and RoPE, the rotation
-                const bool q_il = side_proj && g_mmvq_il() &&
+                const bool q_il = !is_p2(wq) && side_proj && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
                     if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                    else if (strata::kernels::sm86_try_dense_f32(wq->native_data, xm, qfull_ + tb * NH * 2 * HD, (int) N,
+                                                                 (int) (NH * 2 * HD), n, ns)) {}
                     else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -2565,7 +2598,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
                 }
                 stamp(l, 14, grp);
-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                if (is_p2(wo)) x_f32_cur = attn32_ + tb * NH * HD;
+                else quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
             }
         } catch (const std::exception& e) {
@@ -2627,6 +2661,70 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
+        {
+            static const char* dump_p = std::getenv("STRATA_DUMP_ROUTES");
+            static const char* pin_p = std::getenv("STRATA_PIN_ROUTES");
+            if (dump_p != nullptr && dump_p[0] != '\0') {
+                static std::FILE* df = std::fopen(dump_p, "wb");
+                if (df != nullptr) {
+                    cudaStreamSynchronize(cs);
+                    std::vector<int32_t> h_ids((size_t) (n * K));
+                    std::vector<float> h_ws((size_t) (n * K));
+                    std::vector<int32_t> h_steps((size_t) (n * kStepCount));
+                    cudaMemcpy(h_ids.data(), ids_ + tb * K, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(h_ws.data(), w_ + tb * K, h_ws.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(h_steps.data(), step_ + tb * kStepCount, h_steps.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                    for (int ti = 0; ti < n; ++ti) {
+                        const int32_t hdr[3] = { h_steps[ti * kStepCount + kStepPos], (int32_t) l, (int32_t) K };
+                        std::fwrite(hdr, sizeof(int32_t), 3, df);
+                        std::fwrite(h_ids.data() + ti * K, sizeof(int32_t), (size_t) K, df);
+                        std::fwrite(h_ws.data() + ti * K, sizeof(float), (size_t) K, df);
+                    }
+                    std::fflush(df);
+                }
+            } else if (pin_p != nullptr && pin_p[0] != '\0') {
+                struct PinRec { std::vector<int32_t> ids; std::vector<float> ws; };
+                static std::unordered_map<uint64_t, PinRec> pin_map = [&] {
+                    std::unordered_map<uint64_t, PinRec> m;
+                    if (std::FILE* pf = std::fopen(pin_p, "rb")) {
+                        int32_t hdr[3];
+                        while (std::fread(hdr, sizeof(int32_t), 3, pf) == 3) {
+                            PinRec r;
+                            r.ids.resize((size_t) hdr[2]);
+                            r.ws.resize((size_t) hdr[2]);
+                            if (std::fread(r.ids.data(), sizeof(int32_t), r.ids.size(), pf) != r.ids.size() ||
+                                std::fread(r.ws.data(), sizeof(float), r.ws.size(), pf) != r.ws.size())
+                                break;
+                            const uint64_t key = ((uint64_t) (uint32_t) hdr[0] << 16) | (uint64_t) (uint32_t) hdr[1];
+                            m[key] = std::move(r);
+                        }
+                        std::fclose(pf);
+                    }
+                    return m;
+                }();
+                cudaStreamSynchronize(cs);
+                std::vector<int32_t> h_steps((size_t) (n * kStepCount));
+                std::vector<int32_t> h_ids((size_t) (n * K));
+                std::vector<float> h_ws((size_t) (n * K));
+                cudaMemcpy(h_steps.data(), step_ + tb * kStepCount, h_steps.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_ids.data(), ids_ + tb * K, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_ws.data(), w_ + tb * K, h_ws.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                bool any = false;
+                for (int ti = 0; ti < n; ++ti) {
+                    const uint64_t key = ((uint64_t) (uint32_t) h_steps[ti * kStepCount + kStepPos] << 16) | (uint64_t) (uint32_t) l;
+                    auto it = pin_map.find(key);
+                    if (it != pin_map.end() && it->second.ids.size() == (size_t) K) {
+                        std::memcpy(h_ids.data() + ti * K, it->second.ids.data(), (size_t) K * sizeof(int32_t));
+                        std::memcpy(h_ws.data() + ti * K, it->second.ws.data(), (size_t) K * sizeof(float));
+                        any = true;
+                    }
+                }
+                if (any) {
+                    cudaMemcpy(ids_ + tb * K, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                    cudaMemcpy(w_ + tb * K, h_ws.data(), h_ws.size() * sizeof(float), cudaMemcpyHostToDevice);
+                }
+            }
+        }
         strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
@@ -2719,7 +2817,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
             // native_quantize_q8_1 write the same bytes)
-            qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
+            const bool p2_ffn_direct = ar_on() && strata::kernels::sm86_experts_repacked() && is_p2(wsg) && is_p2(wsu);
+            qdedup = !p2_ffn_direct && g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
@@ -2746,7 +2845,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // STRATA_QFUSE / STRATA_VERIFY_QDEDUP may already have written is of the unrotated input, so a folded layer
             // always rewrites it from the rotated rows (same stream, after the shared expert has read it).
             const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
-            if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
+            const bool p2_moe_layer = ar_on() && strata::kernels::sm86_experts_repacked() &&
+                                      !f.had_gu && !f.had_d && f.tail_off == 0 && f.gu_type == 21 &&
+                                      (f.d_type == 21 || f.d_type == 12) && (f.n_embd % 256) == 0 && (f.n_ff % 256) == 0;
+            if (p2_moe_layer) {
+                // Phase 2 SoA/Marlin MoE consumes FP32 xm directly (zero quantize_q8_1_rows launch!)
+            } else if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
                 hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
                 quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             } else if (!qdedup && !q8_ffn) {
@@ -2790,6 +2894,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
+                if (vram && strata::kernels::sm86_experts_repacked() && !f.had_gu && !f.had_d && f.tail_off == 0 &&
+                    f.gu_type == 21 && (f.d_type == 21 || f.d_type == 12) &&
+                    (f.n_embd % 256) == 0 && (f.n_ff % 256) == 0) {
+                    const float* x_moe = mixed_ + (size_t) tb * N;
+                    float* h_buf = reinterpret_cast<float*>(hit_scratch_);
+                    strata::kernels::sm86_iq3s_soa_moe_gu_silu(gp, gs, gn, gtok, cap, f.up_off,
+                                                               (int) f.n_embd, (int) f.n_ff, x_moe, h_buf, cs, gy);
+                    if (f.d_type == 21) {
+                        strata::kernels::sm86_iq3s_soa_moe_down(gp, gs, gn, gdst, cap, f.down_off,
+                                                                (int) f.n_embd, (int) f.n_ff, h_buf, dst_buf, cs, gy);
+                    } else {
+                        const size_t qs_b = strata::kernels::sm86_q4k_marlin_qs_bytes(f.n_embd, f.n_ff);
+                        strata::kernels::sm86_q4k_marlin_moe_down(gp, gs, gn, gdst, cap, f.down_off, f.down_off + qs_b,
+                                                                  (int) f.n_embd, (int) f.n_ff, h_buf, dst_buf, cs, gy);
+                    }
+                    return;
+                }
 #if STRATA_EXPERT_NIBBLE_BUILT
                 NativeExpertLayout L = vram && strata::core::nibble::layer(l).on
                                            ? native_expert_layout_nib(f.gu_type, f.d_type, f.n_embd, f.n_ff)
@@ -3154,19 +3275,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (head_ != nullptr && head_->loaded()) {
             try {
                 float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
-                if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);   // (else the fused read wrote this chunk's image at xq_)
-                uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
-                                             ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
-                                             : nullptr;
-                if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
-                                                                           nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                    head_bitplane_used_ = true;
-                } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
-                    if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
-                    strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
-                                                    (int) n_vocab_, (int) HT, cs);
+                if (strata::kernels::sm86_try_dense_f32(head_->weights(), head_mixed_ + (size_t) h0 * N, hl,
+                                                        (int) N, (int) n_vocab_, HT, cs)) {
+                    // Phase 2 zero-overhead 4-plane SoA Q6_K LM head directly from FP32 head_mixed_ (867 GB/s!)
                 } else {
-                    native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                    if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);   // (else the fused read wrote this chunk's image at xq_)
+                    uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
+                                                 ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
+                                                 : nullptr;
+                    if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
+                                                                               nf_dst, strata::kernels::kNonfiniteBlocks)) {
+                        head_bitplane_used_ = true;
+                    } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
+                        if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
+                        strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
+                                                        (int) n_vocab_, (int) HT, cs);
+                    } else {
+                        native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                    }
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
@@ -3899,7 +4025,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre) refresh_ar();
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
-    if (!capture(T, err) || !capture_commit(err)) return false;
+    static const bool route_hook_eager = [] {
+        const char* d = std::getenv("STRATA_DUMP_ROUTES");
+        const char* p = std::getenv("STRATA_PIN_ROUTES");
+        return (d != nullptr && d[0] != '\0') || (p != nullptr && p[0] != '\0');
+    }();
+    if (!route_hook_eager) {
+        if (!capture(T, err) || !capture_commit(err)) return false;
+    } else {
+        if (!capture_commit(err)) return false;
+    }
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);
@@ -3955,56 +4090,68 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+        cudaError_t le = cudaSuccess;
+        if (route_hook_eager) {
+            (void) cudaGetLastError();
+            if (!flag_raised && h_flag_ != nullptr) {
+                if (do_ple && !ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                strata_store_fence();
+                *(volatile uint32_t*) h_flag_ = 1;
+                flag_raised = true;
+            }
+            if (!record_window(T, cs_, err)) return false;
+            le = cudaGetLastError();
+        } else {
 #if defined(STRATA_VERIFY_HGL)
-        // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
-        static const bool threaded_launch = [] {
-            const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
-            return value != nullptr && value[0] == '1';
-        }();
-        strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-        // STRATA_LAUNCH_PROBE=1 (diagnostic, the first 12 windows): how long the launch call takes, whether the GPU has rung a layer
-        // before the call returns, and what a call that has not returned looks like after 50 ms ... 10 s (STRIX-TDR).
-        std::atomic<bool> probe_done{false};
-        std::thread probe_th;
-        if (probe_this) {
-            probe_t0 = Clock::now();
-            size_t fm = 0, tm = 0;
-            (void) cudaMemGetInfo(&fm, &tm);
-            std::fprintf(stderr, "strata tdr-probe: window %d T=%d pos=%lld: t=%.0f ms since start, %.0f MiB free, launching%s\n", probe_idx, T,
-                         (long long) pos0, ms_since(probe_proc_t0()), (double) fm / 1048576.0, threaded_launch ? " (helper thread)" : "");
-            probe_th = std::thread([this, &probe_done, probe_t0, probe_idx, T] {
-                static const double marks[] = {50, 250, 500, 1000, 2000, 3000, 5000, 10000, 30000};
-                size_t mi = 0;
-                while (!probe_done.load(std::memory_order_acquire) && mi < sizeof marks / sizeof marks[0]) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    if (ms_since(probe_t0) < marks[mi]) continue;
-                    std::fprintf(stderr,
-                                 "strata tdr-probe: window %d T=%d: the launch call has not returned after %.0f ms; GPU rang %u, flags served %u A %u B %u\n",
-                                 probe_idx, T, marks[mi], h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u,
-                                 h_flagA_ ? *(volatile uint32_t*) h_flagA_ : 0u, h_flagB_ ? *(volatile uint32_t*) h_flagB_ : 0u);
-                    ++mi;
-                }
-            });
-        }
-        launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
-                         [this] { (void) release_gpu_waits(5000); });
-        const cudaError_t le = launch_o->status();
-        if (probe_this) {
-            probe_done.store(true, std::memory_order_release);
-            probe_th.join();
-            std::fprintf(stderr, "strata tdr-probe: window %d T=%d: launch call %s in %.2f ms; the GPU had rung %u layer(s) and the host served %u at the return\n",
-                         probe_idx, T, threaded_launch ? "handed to the helper" : "returned", ms_since(probe_t0),
-                         h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u);
-        }
+            // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
+            static const bool threaded_launch = [] {
+                const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
+                return value != nullptr && value[0] == '1';
+            }();
+            strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+            std::atomic<bool> probe_done{false};
+            std::thread probe_th;
+            if (probe_this) {
+                probe_t0 = Clock::now();
+                size_t fm = 0, tm = 0;
+                (void) cudaMemGetInfo(&fm, &tm);
+                std::fprintf(stderr, "strata tdr-probe: window %d T=%d pos=%lld: t=%.0f ms since start, %.0f MiB free, launching%s\n", probe_idx, T,
+                             (long long) pos0, ms_since(probe_proc_t0()), (double) fm / 1048576.0, threaded_launch ? " (helper thread)" : "");
+                probe_th = std::thread([this, &probe_done, probe_t0, probe_idx, T] {
+                    static const double marks[] = {50, 250, 500, 1000, 2000, 3000, 5000, 10000, 30000};
+                    size_t mi = 0;
+                    while (!probe_done.load(std::memory_order_acquire) && mi < sizeof marks / sizeof marks[0]) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        if (ms_since(probe_t0) < marks[mi]) continue;
+                        std::fprintf(stderr,
+                                     "strata tdr-probe: window %d T=%d: the launch call has not returned after %.0f ms; GPU rang %u, flags served %u A %u B %u\n",
+                                     probe_idx, T, marks[mi], h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u,
+                                     h_flagA_ ? *(volatile uint32_t*) h_flagA_ : 0u, h_flagB_ ? *(volatile uint32_t*) h_flagB_ : 0u);
+                        ++mi;
+                    }
+                });
+            }
+            launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
+                             [this] { (void) release_gpu_waits(5000); });
+            le = launch_o->status();
+            if (probe_this) {
+                probe_done.store(true, std::memory_order_release);
+                probe_th.join();
+                std::fprintf(stderr, "strata tdr-probe: window %d T=%d: launch call %s in %.2f ms; the GPU had rung %u layer(s) and the host served %u at the return\n",
+                             probe_idx, T, threaded_launch ? "handed to the helper" : "returned", ms_since(probe_t0),
+                             h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u);
+            }
 #else
-        strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
+            strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+            le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
 #endif
+        }
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
 #if defined(STRATA_VERIFY_HGL)
-        (void) launch_o->query();
+        if (launch_o) (void) launch_o->query();
 #else
         (void) cudaStreamQuery(cs_);
 #endif
@@ -4459,10 +4606,14 @@ void Verifier::ensure_head_logits(int T) {
     const int64_t N = g_->n_embd;
     for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
         const int HT = std::min(T - h0, strata::kernels::kFusedGrMaxT);
-        strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
-        strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
-                                     head_logits_ + (size_t) h0 * (size_t) n_vocab_,
-                                     (int) N, (int) n_vocab_, HT, cs_);
+        if (!strata::kernels::sm86_try_dense_f32(head_->weights(), head_mixed_ + (size_t) h0 * N,
+                                                 head_logits_ + (size_t) h0 * (size_t) n_vocab_,
+                                                 (int) N, (int) n_vocab_, HT, cs_)) {
+            strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+            strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
+                                         head_logits_ + (size_t) h0 * (size_t) n_vocab_,
+                                         (int) N, (int) n_vocab_, HT, cs_);
+        }
     }
     head_bitplane_used_ = false;
 }

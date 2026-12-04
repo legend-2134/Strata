@@ -1,6 +1,7 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
@@ -1469,6 +1470,42 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
 #if !defined(__HIPCC__)
+    {
+        strata::kernels::Sm86DenseEntry p2_e{};
+        if (strata::kernels::sm86_dense_lookup(W_blocks, p2_e) && p2_e.n_in == (int) K && p2_e.n_out == (int) N) {
+            if (p2_e.kind == strata::kernels::Sm86DenseKind::Q4kMarlin && beta == 0.0f && T <= 64) {
+                strata::kernels::sm86_q4k_marlin_gemm_f16(p2_e.primary, p2_e.secondary, X, Y, (int) K, (int) N, (int) T,
+                                                          (int) (ldx > 0 ? ldx : K), (int) (ldy > 0 ? ldy : N), stream_);
+                return;
+            }
+            if (N * K > scratch_elems_) {
+                const int64_t rows = scratch_elems_ / K;
+                if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
+                if (ldy <= 0) ldy = N;
+                for (int64_t r0 = 0; r0 < N; r0 += rows) {
+                    const int64_t n = (N - r0 < rows) ? N - r0 : rows;
+                    strata::kernels::sm86_try_dequant_f16(W_blocks, r0, n, K, scratch_, stream_);
+                    f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
+                }
+                if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                return;
+            }
+            if (side_scratch_) {
+                uint16_t* const s = side_cur_ == 0 ? scratch_ : side_scratch_;
+                (void) cudaStreamWaitEvent((cudaStream_t) side_stream_, (cudaEvent_t) side_free_[side_cur_], 0);
+                strata::kernels::sm86_try_dequant_f16(W_blocks, 0, N, K, s, side_stream_);
+                (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) side_stream_);
+                (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
+                f16(X, s, Y, T, N, K, ldy, beta);
+                (void) cudaEventRecord((cudaEvent_t) side_free_[side_cur_], (cudaStream_t) stream_);
+                side_cur_ ^= 1;
+                return;
+            }
+            strata::kernels::sm86_try_dequant_f16(W_blocks, 0, N, K, scratch_, stream_);
+            f16(X, scratch_, Y, T, N, K, ldy, beta);
+            return;
+        }
+    }
     if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
         strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
         return;

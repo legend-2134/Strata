@@ -19,6 +19,7 @@
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_gdn_preprocess.hpp"
@@ -173,6 +174,9 @@ bool gemv_quantized(const WeightRef& w, const Planes& p, const strata::kernels::
             return false;
         }
         try {
+            if (sm86_try_dense_f32(w.native_data, x_f32, y, (int) n_in, (int) n_out, 1, stream)) {
+                return true;
+            }
             // Plan v0.3 P3: a caller whose previous native projection quantized the SAME x into the shared
             // scratch, with no native projection in between, passes x_q8_1_ready and the quantize is skipped.
             if (!x_q8_1_ready) native_quantize_q8_1(x_f32, w.native_q8_1, (int) n_in, 1, stream);
@@ -1055,7 +1059,26 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     strata::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;
     if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
-    else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
+    else if (st.kv_q4) {
+        pools.k_q4 = st.k_q4;
+        pools.v_q4 = st.v_q4;
+        static const bool uva_cold = [] {
+            const char* v = std::getenv("STRATA_QSA_UVA_COLD");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        if (uva_cold && st.kv_mode == 1 && st.map.n_cold > 0 && st.host.k_q4 != nullptr && st.host.v_q4 != nullptr) {
+            void* dk = nullptr;
+            void* dv = nullptr;
+            if (cudaHostGetDevicePointer(&dk, st.host.k_q4, 0) == cudaSuccess &&
+                cudaHostGetDevicePointer(&dv, st.host.v_q4, 0) == cudaSuccess) {
+                pools.cold_k_q4 = (const uint8_t*) dk;
+                pools.cold_v_q4 = (const uint8_t*) dv;
+                pools.cold_table = st.map.cold_table;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
     else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
     return pools;
@@ -1064,6 +1087,13 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
     if (st.kv_mode != 1) return;
+    static const bool uva_cold = [] {
+        const char* v = std::getenv("STRATA_QSA_UVA_COLD");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    // Phase 2 Guardrail #2a: in exclusive Q4 UVA mode, cold 4-token blocks are read directly via zero-copy
+    // ld.global.nc inside qsa_decode_attn without synchronous 64-token page swaps on the critical decode stream.
+    if (uva_cold && st.kv_q4 && st.map.n_cold > 0 && st.host.k_q4 != nullptr && st.host.v_q4 != nullptr) return;
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
 }

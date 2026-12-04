@@ -54,6 +54,7 @@
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -5372,15 +5373,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                         bool tp_call = false;
 #if !defined(STRATA_GPU_METAL)
-                        tp_call = tp_ok && !old_sel && active >= tp_min &&
+                        tp_call = !st.idx_fp8 && tp_ok && !old_sel && active >= tp_min &&
                                   strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.sel_batch, m.max_blocks, s,
                                                                              m.sel_scores, m.attn, tp_bytes, m.cs, active);
 #endif
                         if (st.idx_fp8) {
-                            strata::kernels::qsa_block_scores_fp8(st.idx_pooled_fp8, st.idx_pooled_scale, st.idx_dead,
-                                                                  m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, s,
-                                                                  m.sel_scores, m.cs, active);
+                            if (old_sel || !strata::kernels::qsa_block_scores_fp8_tc(st.idx_pooled_fp8, st.idx_pooled_scale, st.idx_dead,
+                                                                                      m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, s,
+                                                                                      m.sel_scores, m.cs, active))
+                                strata::kernels::qsa_block_scores_fp8(st.idx_pooled_fp8, st.idx_pooled_scale, st.idx_dead,
+                                                                      m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, s,
+                                                                      m.sel_scores, m.cs, active);
                         } else if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                              m.cs, active)))
@@ -5537,7 +5541,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    const bool excl_spill = excl_cold && (p0 + T > st.n_slots * s.page_size);
+                    const bool excl_spill = excl_cold && pools.cold_table == nullptr && (p0 + T > st.n_slots * s.page_size);
                     bool gated = false;
                     if (excl_spill) {
                         const int64_t sub = 16;
@@ -6565,7 +6569,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // fused layout (its Hq holds stream_all_min() - 1 tokens' rows).
                             static const bool ws_dbg = std::getenv("STRATA_DBG_NAN") != nullptr;
                             const double ws_u = n > 0 ? (double) rows_local / (double) n : 0.0;
-                            if (ws::mode() != 0 && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
+                            if (ws::mode() != 0 && !strata::kernels::sm86_experts_repacked() && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
                                 lay.native && m.cache != nullptr && m.host_res != nullptr && !wmma_l &&
                                 !mmq_plan().direct[(size_t) l] && lay.fmt[(size_t) l].up_off == mmq_gub / 2 &&
                                 order_peer.empty() && rows_cpu == 0 && rows_local == T * K && !m.fused_bufs && m.group_cap == 0 &&
@@ -7434,7 +7438,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return true;
                             }
                             // few rows: the quantized grouped kernels on the GGUF blob, no dequantize (fewrows.hpp)
-                            if (fr_env) {
+                            if (fr_env && !(cslot >= 0 && strata::kernels::sm86_experts_repacked())) {
                                 const int64_t fo0 = m.off[(size_t) e], fne = m.cnt[(size_t) e];
                                 if (fewrows_takes(fr_env, !use_mmq, lay.native, had_gu || had_d, fne)) {
                                     const auto& f = lay.fmt[(size_t) l];
@@ -7469,13 +7473,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             const int q = (int) (j % DQ);
                             if (lay.native) {
-                                // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
+                                // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas (or Phase 2 SoA/Marlin for resident VRAM slots)
                                 const auto& f = lay.fmt[(size_t) l];
-                                strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                                   m.dq_gu[q], m.cs,
-                                                                   f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
-                                strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
-                                                                f.tail_off ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
+                                if (cslot >= 0 && strata::kernels::sm86_experts_repacked() && !f.had_gu && !f.had_d &&
+                                    f.tail_off == 0 && f.gu_type == 21 && (f.d_type == 21 || f.d_type == 12) &&
+                                    (f.n_embd % 256) == 0 && (f.n_ff % 256) == 0) {
+                                    strata::kernels::sm86_iq3s_soa_dequant_gu_f16(blob_dev, blob_dev + f.up_off,
+                                                                                  (int) f.n_ff, (int) f.n_embd, m.dq_gu[q], m.cs);
+                                    if (f.d_type == 21) {
+                                        strata::kernels::sm86_iq3s_soa_dequant_f16(blob_dev + f.down_off, (int) f.n_embd,
+                                                                                   (int) f.n_ff, m.dq_d[q], m.cs);
+                                    } else {
+                                        const size_t qs_b = strata::kernels::sm86_q4k_marlin_qs_bytes(f.n_embd, f.n_ff);
+                                        strata::kernels::sm86_q4k_marlin_dequant_f16(blob_dev + f.down_off,
+                                                                                     blob_dev + f.down_off + qs_b,
+                                                                                     (int) f.n_embd, (int) f.n_ff, m.dq_d[q], m.cs);
+                                    }
+                                } else {
+                                    strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                                                       m.dq_gu[q], m.cs,
+                                                                       f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
+                                    strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
+                                                                    f.tail_off ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
+                                }
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
@@ -8891,10 +8911,26 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     dq = (dq + 1) % DQ;
                     if (lay.native) {
                         const auto& f = lay.fmt[(size_t) l];
-                        strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                           m.dq_gu[dq], cs, nullptr);
-                        strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
-                                                        nullptr);
+                        if (stage_of[u] < 0 && strata::kernels::sm86_experts_repacked() && !f.had_gu && !f.had_d &&
+                            f.tail_off == 0 && f.gu_type == 21 && (f.d_type == 21 || f.d_type == 12) &&
+                            (f.n_embd % 256) == 0 && (f.n_ff % 256) == 0) {
+                            strata::kernels::sm86_iq3s_soa_dequant_gu_f16(blob_dev, blob_dev + f.up_off,
+                                                                          (int) f.n_ff, (int) f.n_embd, m.dq_gu[dq], cs);
+                            if (f.d_type == 21) {
+                                strata::kernels::sm86_iq3s_soa_dequant_f16(blob_dev + f.down_off, (int) f.n_embd,
+                                                                           (int) f.n_ff, m.dq_d[dq], cs);
+                            } else {
+                                const size_t qs_b = strata::kernels::sm86_q4k_marlin_qs_bytes(f.n_embd, f.n_ff);
+                                strata::kernels::sm86_q4k_marlin_dequant_f16(blob_dev + f.down_off,
+                                                                             blob_dev + f.down_off + qs_b,
+                                                                             (int) f.n_embd, (int) f.n_ff, m.dq_d[dq], cs);
+                            }
+                        } else {
+                            strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                                               m.dq_gu[dq], cs, nullptr);
+                            strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
+                                                            nullptr);
+                        }
                     } else {
                         blob_dequant_f16(blob_dev, m.dq_gu[dq], m.dq_d[dq], cs);
                     }
@@ -9459,9 +9495,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                                     strata::kernels::kStepNBid)] + 1;
                             static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                             if (st.idx_fp8) {
-                                strata::kernels::qsa_block_scores_fp8(st.idx_pooled_fp8, st.idx_pooled_scale, st.idx_dead,
-                                                                      m.q_idx + q0 * 512, steps0, nb, m.max_blocks, s,
-                                                                      m.sel_scores, cs, active);
+                                if (old_sel || !strata::kernels::qsa_block_scores_fp8_tc(st.idx_pooled_fp8, st.idx_pooled_scale, st.idx_dead,
+                                                                                          m.q_idx + q0 * 512, steps0, nb, m.max_blocks, s,
+                                                                                          m.sel_scores, cs, active))
+                                    strata::kernels::qsa_block_scores_fp8(st.idx_pooled_fp8, st.idx_pooled_scale, st.idx_dead,
+                                                                          m.q_idx + q0 * 512, steps0, nb, m.max_blocks, s,
+                                                                          m.sel_scores, cs, active);
                             } else if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                                  cs, active))
@@ -9474,7 +9513,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
-                        const bool excl_spill = excl_cold && (p0 + T > st.n_slots * s.page_size);
+                        const bool excl_spill = excl_cold && pools.cold_table == nullptr && (p0 + T > st.n_slots * s.page_size);
                         bool gated = false;
                         if (excl_spill) {
                             const int64_t sub = 16;

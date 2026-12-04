@@ -8,6 +8,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -309,6 +310,7 @@ struct Pending {
     uint64_t bytes;
     DevicePtr data;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
+    strata::kernels::Sm86DenseEntry sm86;
 };
 }
 
@@ -387,7 +389,13 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     err = "native dense: incompatible matrix " + tensor.name;
                     return false;
                 }
-                total += alloc_bytes(strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1));
+                uint64_t w_bytes = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
+                if (strata::kernels::sm86_phase2_enabled() && tensor.type == 12 && (ref.ne0 % 256) == 0 &&
+                    (ref.ne1 % 32) == 0) {
+                    w_bytes = strata::kernels::sm86_q4k_marlin_qs_bytes(ref.ne1, ref.ne0) +
+                              strata::kernels::sm86_q4k_marlin_dm_bytes(ref.ne1, ref.ne0);
+                }
+                total += alloc_bytes(w_bytes);
             }
         }
         if (hc_q8_env())   // a bf16 pack: `load` quantizes the layers' down / up projections that the GGUF does not carry as Q8_0
@@ -432,7 +440,10 @@ void NativeDense::release() {
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     if (scratch_) cudaFree(scratch_);
-    for (void* p : weights_) cudaFree(p);
+    for (void* p : weights_) {
+        strata::kernels::sm86_dense_unregister(p);
+        cudaFree(p);
+    }
     scratch_ = nullptr;
     weights_.clear();
     packed_keys_.clear();
@@ -464,6 +475,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
+        // Phase 2 Guardrail #1: single reusable <= 64 MiB GPU staging buffer for tensor-by-tensor in-memory repacking
+        DevicePtr repack_tmp;
+        size_t repack_tmp_cap = 0;
+        size_t p2_iq3s_n = 0, p2_q4k_n = 0;
+        uint64_t p2_q4k_extra = 0;
         std::vector<uint64_t> per_layer;
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
@@ -570,13 +586,45 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = strata::kernels::native_mmvq_weight_bytes(
+                const auto raw_bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
+                const bool p2_iq3s = strata::kernels::sm86_phase2_enabled() && tensor.type == 21 &&
+                                     (ref.ne0 % 256) == 0 && (ref.ne1 % 32) == 0;
+                const bool p2_q4k = strata::kernels::sm86_phase2_enabled() && tensor.type == 12 &&
+                                    (ref.ne0 % 256) == 0 && (ref.ne1 % 32) == 0;
+                const uint64_t qs_b = p2_q4k ? strata::kernels::sm86_q4k_marlin_qs_bytes(ref.ne1, ref.ne0) : 0;
+                const uint64_t dm_b = p2_q4k ? strata::kernels::sm86_q4k_marlin_dm_bytes(ref.ne1, ref.ne0) : 0;
+                const uint64_t bytes = p2_q4k ? (qs_b + dm_b) : raw_bytes;
                 void* allocation = nullptr;
                 auto status = cudaMalloc(&allocation, bytes);
                 DevicePtr data(allocation);
-                if (status == cudaSuccess)
+                strata::kernels::Sm86DenseEntry p2_entry{};
+                if (status == cudaSuccess && (p2_iq3s || p2_q4k)) {
+                    if (raw_bytes > repack_tmp_cap) {
+                        repack_tmp.reset();
+                        void* tmp = nullptr;
+                        status = cudaMalloc(&tmp, raw_bytes);
+                        if (status == cudaSuccess) { repack_tmp.reset(tmp); repack_tmp_cap = raw_bytes; }
+                    }
+                    if (status == cudaSuccess)
+                        status = cudaMemcpy(repack_tmp.get(), tdata, raw_bytes, cudaMemcpyHostToDevice);
+                    if (status == cudaSuccess) {
+                        if (p2_iq3s) {
+                            strata::kernels::sm86_repack_iq3s_soa(repack_tmp.get(), data.get(), ref.ne1, ref.ne0, nullptr);
+                            p2_entry = {strata::kernels::Sm86DenseKind::Iq3sSoa, data.get(), nullptr, (int) ref.ne0, (int) ref.ne1};
+                            ++p2_iq3s_n;
+                        } else {
+                            uint8_t* dm_ptr = reinterpret_cast<uint8_t*>(data.get()) + qs_b;
+                            strata::kernels::sm86_repack_q4k_marlin(repack_tmp.get(), data.get(), dm_ptr, ref.ne1, ref.ne0, nullptr);
+                            p2_entry = {strata::kernels::Sm86DenseKind::Q4kMarlin, data.get(), dm_ptr, (int) ref.ne0, (int) ref.ne1};
+                            ++p2_q4k_n;
+                            p2_q4k_extra += bytes - raw_bytes;
+                        }
+                        status = cudaGetLastError();
+                    }
+                } else if (status == cudaSuccess) {
                     status = cudaMemcpy(data.get(), tdata, bytes, cudaMemcpyHostToDevice);
+                }
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
@@ -613,7 +661,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense", strata::ggml_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed)});
+                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), p2_entry});
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -722,6 +770,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
             }
         }
+        if (repack_tmp) {
+            (void) cudaDeviceSynchronize();
+            repack_tmp.reset();
+        }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
@@ -743,8 +795,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 ++packed_count;
                 weights_.push_back(item.packed.release());
             }
+            if (item.sm86.kind != strata::kernels::Sm86DenseKind::None) {
+                strata::kernels::sm86_dense_register(item.data.get(), item.sm86);
+            }
             weights_.push_back(item.data.release());
         }
+        if (p2_iq3s_n || p2_q4k_n)
+            std::fprintf(stderr, "strata: phase2 dense repack: %zu IQ3_S SoA (+0.0 MiB) + %zu Q4_K Marlin (+%.1f MiB VRAM; STRATA_SM86_PHASE2=0 disables)\n",
+                         p2_iq3s_n, p2_q4k_n, (double) p2_q4k_extra / 1048576.0);
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);

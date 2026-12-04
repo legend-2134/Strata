@@ -277,6 +277,12 @@ private:
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)
+    bool sm86_repack_on_ = false;       ///< Phase 2: VRAM slots hold SoA IQ3_S (+ Q4_K Marlin down for blk.0..4)
+    std::vector<int32_t> slot_layer_;   ///< [slots_] -> layer owning that slot (for fill/refill repacking)
+    uint8_t* repack_tmp_ = nullptr;     ///< Single reusable <= 2 MiB GPU staging buffer for slot repacking
+    size_t repack_tmp_cap_ = 0;
+    void sm86_init_repack();
+    bool sm86_repack_slot(int32_t slot, void* stream, std::string& err);
 };
 
 }  // namespace strata::core

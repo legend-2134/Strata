@@ -21,6 +21,7 @@
 #pragma once
 
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -382,11 +383,22 @@ inline bool any_on() {
 }
 
 /// Bytes of one of layer `l`'s VRAM slots: the converted size for a converted layer, else the layout's blob bytes
-/// (exactly `expert_layout().blob_bytes(l)`: with the switch off every caller sizes what it sized before).
+/// (+64 KiB on blk.0..4 Q4_K down layers when Phase 2 Marlin MoE repacking is active).
 inline uint64_t slot_bytes(int64_t l) {
     const auto& t = detail::table();
-    if (l >= 0 && (size_t) l < t.size()) return t[(size_t) l].slot_bytes;
-    return strata::kernels::cpu::expert_layout().blob_bytes(l);
+    if (l >= 0 && (size_t) l < t.size() && t[(size_t) l].on) return t[(size_t) l].slot_bytes;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    uint64_t b = (l >= 0 && (size_t) l < t.size()) ? t[(size_t) l].slot_bytes : lay.blob_bytes(l);
+    if (strata::kernels::sm86_phase2_enabled() && lay.native && l >= 0 && (size_t) l < lay.fmt.size()) {
+        const auto& f = lay.fmt[(size_t) l];
+        if (!f.had_gu && !f.had_d && f.tail_off == 0 && f.gu_type == 21 && f.d_type == 12 &&
+            (f.n_embd % 256) == 0 && (f.n_ff % 256) == 0) {
+            const uint64_t marlin_d = (uint64_t) strata::kernels::sm86_q4k_marlin_qs_bytes(f.n_embd, f.n_ff) +
+                                      (uint64_t) strata::kernels::sm86_q4k_marlin_dm_bytes(f.n_embd, f.n_ff);
+            b = std::max<uint64_t>(b, (uint64_t) f.down_off + marlin_d);
+        }
+    }
+    return b;
 }
 
 // ------------------------------------------------------------------------------------------------ fatal paths

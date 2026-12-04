@@ -62,9 +62,23 @@ __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[j] = (float) c[j] * sc;
 }
+__device__ __forceinline__ long long resolve_qsa_row(const QsaAttnPools& p, int cell, int kvh, int n_kv_heads, int page_size) {
+    const int blk = cell / page_size;
+    const long long page = (long long) p.page_table[blk];
+    if (page >= 0) return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+    if (p.cold_table != nullptr) {
+        const long long cpage = (long long) p.cold_table[blk];
+        if (cpage >= 0) return -((cpage * n_kv_heads + kvh) * page_size + (cell % page_size)) - 2ll;
+    }
+    return -1ll;
+}
+__device__ __forceinline__ const uint8_t* q4_row_ptr(const QsaAttnPools& p, bool value, long long row) {
+    if (row >= 0) return (value ? p.v_q4 : p.k_q4) + row * 144ll;
+    return (value ? p.cold_v_q4 : p.cold_k_q4) + ((-row) - 2ll) * 144ll;
+}
 __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
-    // Phase 1 Bug 4: Software INT4 (uint32_t = 8 values) + per-16 FP8 (E4M3) scale (144 B/head, 16-byte aligned).
-    const uint8_t* row_ptr = (value ? p.v_q4 : p.k_q4) + row * 144ll;
+    // Phase 1/2: Software INT4 (uint32_t = 8 values) + per-16 UE5M3 scale (144 B/head, hot VRAM or zero-copy UVA cold DDR4).
+    const uint8_t* row_ptr = q4_row_ptr(p, value, row);
     const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(row_ptr + (d0 >> 1)));
     const float d = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + (d0 >> 4)));
     const float neg8d = -8.0f * d;
@@ -197,13 +211,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     }
     if (t < CHUNK) {
         long long r = -1;
-        if (t < n_here) {
-            const int cell = ids[c0 + t];
-            const long long page = (long long) p.page_table[cell / page_size];
-            // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
-            // (score -FLT_MAX, weight 0) instead of being read from before the pool.
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
-        }
+        if (t < n_here) r = resolve_qsa_row(p, ids[c0 + t], kvh, n_kv_heads, page_size);
         srow[t] = r;
     }
     __syncthreads();
@@ -214,7 +222,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         // reductions per cell
         constexpr int HPT = G * CHUNK / THREADS;   // heads per thread (3)
         const int c = t % CHUNK, h0 = (t / CHUNK) * HPT;
-        if (c >= n_here || srow[c] < 0) {
+        if (c >= n_here || srow[c] == -1) {
 #pragma unroll
             for (int j = 0; j < HPT; ++j) sp[h0 + j][c] = -FLT_MAX;
         } else {
@@ -244,7 +252,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     } else
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.
     for (int c = warp; c < CHUNK; c += WARPS) {
-        if (c >= n_here || srow[c] < 0) {
+        if (c >= n_here || srow[c] == -1) {
             if (lane < G) sp[lane][c] = -FLT_MAX;
             continue;
         }
@@ -286,8 +294,8 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
         const float m = warp_max(fmaxf(a, b));
-        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
-        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        const float ea = (lane < n_here && srow[lane] != -1) ? __expf(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && srow[lane + 32] != -1) ? __expf(b - m) : 0.0f;
         sp[h][lane] = ea;
         sp[h][lane + 32] = eb;
         const float l = warp_sum(ea + eb);
@@ -299,15 +307,15 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     for (int c = 0; c < n_here; ++c) {
-        if (srow[c] < 0) continue;   // masked above, weight 0
+        if (srow[c] == -1) continue;   // masked above, weight 0
         float v;
         if constexpr (KV_MODE == 0) {
             v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
         } else if constexpr (KV_MODE == 1) {
             const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
             v = (float) p.v_q[srow[c] * HD + t] * sc;
-        } else {   // modes 2 and 3: V is rotated software INT4 + per-16 FP8 scale (144 B/head)
-            const uint8_t* row_ptr = p.v_q4 + srow[c] * 144ll;
+        } else {   // modes 2 and 3: V is rotated software INT4 + per-16 UE5M3 scale (144 B/head, hot or UVA cold)
+            const uint8_t* row_ptr = q4_row_ptr(p, true, srow[c]);
             const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(row_ptr) + (t >> 3));
             const float d = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + (t >> 4)));
             const int nibble = (int) ((w >> (4 * (t & 7))) & 0x0Fu) - 8;
@@ -423,7 +431,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         qr[h][4] = qb.x; qr[h][5] = qb.y; qr[h][6] = qb.z; qr[h][7] = qb.w;
     }
     for (int c = warp; c < CHUNK; c += WARPS) {
-        if (c >= n_here || srow[c] < 0) {
+        if (c >= n_here || srow[c] == -1) {
             if (lane < G) spt[c][lane] = -FLT_MAX;
             continue;
         }
@@ -444,8 +452,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
     for (int h = warp; h < G; h += WARPS) {
         const float a = spt[lane][h], b = spt[lane + 32][h];
         const float m = warp_max(fmaxf(a, b));
-        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
-        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        const float ea = (lane < n_here && srow[lane] != -1) ? __expf(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && srow[lane + 32] != -1) ? __expf(b - m) : 0.0f;
         spt[lane][h] = ea;
         spt[lane + 32][h] = eb;
         const float l = warp_sum(ea + eb);
@@ -557,8 +565,8 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     } else if constexpr (KV_MODE == 1) {
         const float sc = __half2float(__ushort_as_half(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
         return (float) p.v_q[row * HD + d] * sc;
-    } else {   // modes 2 and 3: V is rotated software INT4 + per-16 FP8 scale (144 B/head)
-        const uint8_t* row_ptr = p.v_q4 + row * 144ll;
+    } else {   // modes 2 and 3: V is rotated software INT4 + per-16 UE5M3 scale (144 B/head, hot or UVA cold)
+        const uint8_t* row_ptr = q4_row_ptr(p, true, row);
         const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(row_ptr) + (d >> 3));
         const float dd = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + (d >> 4)));
         const int nibble = (int) ((w >> (4 * (d & 7))) & 0x0Fu) - 8;
@@ -601,13 +609,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
     if (t < CHUNK) {
         long long r = -1;
-        if (t < n_here) {
-            const int cell = ids[c0 + t];
-            const long long page = (long long) p.page_table[cell / page_size];
-            // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
-            // (score -FLT_MAX, weight 0) instead of being read from before the pool.
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
-        }
+        if (t < n_here) r = resolve_qsa_row(p, ids[c0 + t], kvh, n_kv_heads, page_size);
         srow[t] = r;
     }
     __syncthreads();
@@ -623,7 +625,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
             cc[j] = warp + WARPS * (i + j);
-            all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
+            all_ok = all_ok && cc[j] < n_here && srow[cc[j]] != -1;
         }
         if (all_ok) {
             float kk[NC][8];
@@ -649,7 +651,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         } else {
             for (int k = 0; k < NC; ++k) {   // a masked or out-of-range cell in the group: one cell at a time
                 const int c = cc[k];
-                if (c >= n_here || srow[c] < 0) {
+                if (c >= n_here || srow[c] == -1) {
                     if (lane < G) sp[lane][c] = -FLT_MAX;
                     continue;
                 }
@@ -675,8 +677,8 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
         const float m = warp_max_x<DPP_>(fmaxf(a, b));
-        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
-        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        const float ea = (lane < n_here && srow[lane] != -1) ? __expf(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && srow[lane + 32] != -1) ? __expf(b - m) : 0.0f;
         spt[lane][h] = ea;
         spt[lane + 32][h] = eb;
         const float l = warp_sum_x<DPP_>(ea + eb);
@@ -697,7 +699,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.
     for (; c + 4 <= n_here; c += 4) {
         const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
-        if ((r0 | r1 | r2 | r3) < 0) break;
+        if (r0 == -1 || r1 == -1 || r2 == -1 || r3 == -1) break;
         const float v0 = load_v1<KV_MODE>(p, r0, t), v1 = load_v1<KV_MODE>(p, r1, t);
         const float v2 = load_v1<KV_MODE>(p, r2, t), v3 = load_v1<KV_MODE>(p, r3, t);
         fold(c, v0);
@@ -706,7 +708,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         fold(c + 3, v3);
     }
     for (; c < n_here; ++c) {
-        if (srow[c] < 0) continue;   // masked above, weight 0
+        if (srow[c] == -1) continue;   // masked above, weight 0
         fold(c, load_v1<KV_MODE>(p, srow[c], t));
     }
 #pragma unroll

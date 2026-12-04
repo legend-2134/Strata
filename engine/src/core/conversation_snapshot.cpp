@@ -491,6 +491,18 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
+        if (i == 4 && from.idx_pooled == nullptr && to.idx_pooled == nullptr &&
+            from.idx_pooled_fp8 != nullptr && from.idx_pooled_scale != nullptr &&
+            to.idx_pooled_fp8 != nullptr && to.idx_pooled_scale != nullptr) {
+            const size_t fp8_b = (size_t) lf.pooled_rows * (size_t) g.idx_key_dim;
+            const size_t sc_b = (size_t) lf.pooled_rows * sizeof(uint16_t);
+            const cudaError_t e1 = conversation_detail::copy_nonblocking(to.idx_pooled_fp8, from.idx_pooled_fp8, fp8_b, queued);
+            const cudaError_t e2 = (e1 == cudaSuccess)
+                ? conversation_detail::copy_nonblocking(to.idx_pooled_scale, from.idx_pooled_scale, sc_b, queued)
+                : e1;
+            if (e2 != cudaSuccess) { error = std::string("conversation snapshot direct copy (fp8 idx): ") + cudaGetErrorString(e2); return false; }
+            continue;
+        }
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }

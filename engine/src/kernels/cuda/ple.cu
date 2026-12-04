@@ -20,6 +20,7 @@
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 
 #include <cuda_runtime.h>
@@ -312,9 +313,11 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     } else if (w.key_bf16 != nullptr) {
         bf16_gemv_fp32_mmvf(emb, w.key_bf16, d_key, n_embd, hc_dim, stream);
     } else if (native_key) {
-        native_quantize_q8_1(emb, w.key_native_q8_1, n_embd, 1, stream);
-        native_mmvq(w.key_native_type, w.key_native_data, w.key_native_q8_1,
-                    d_key, n_embd, hc_dim, 1, stream);
+        if (!sm86_try_dense_f32(w.key_native_data, emb, d_key, n_embd, hc_dim, 1, stream)) {
+            native_quantize_q8_1(emb, w.key_native_q8_1, n_embd, 1, stream);
+            native_mmvq(w.key_native_type, w.key_native_data, w.key_native_q8_1,
+                        d_key, n_embd, hc_dim, 1, stream);
+        }
     } else {
         quantize_q8_0(emb, d_act, n_embd, st);
         s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);

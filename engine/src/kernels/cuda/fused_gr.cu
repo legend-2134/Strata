@@ -9,6 +9,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -4479,6 +4480,17 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         }
         return q8;
     }
+#if !defined(__HIPCC__)
+    static const bool p2_hc_on = [] {
+        const char* v = std::getenv("STRATA_SM86_HC");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (p2_hc_on && sm86_phase2_enabled() && n_tok >= 4 && !q8 && stamp_buf == nullptr &&
+        a[0].s_down == nullptr && a[0].s_up == nullptr &&
+        sm86_hc_2kernel_read(m.a, n_tok, xn_scratch, stream)) {
+        return false;
+    }
+#endif
     // the two-kernel read above (another summation order): STRATA_GR_V3=0 / 1, unset = gr_v3_default_on (a 12.0 card with > 13 GiB)
     static const int v3_env = [] { const char* v = std::getenv("STRATA_GR_V3"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     static int split3[64] = {};   // per device: 0 = not decided yet, 1 / 2 = column halves S, -1 = does not fit

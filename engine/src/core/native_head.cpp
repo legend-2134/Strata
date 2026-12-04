@@ -5,6 +5,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/platform/memory.hpp"
 
@@ -87,6 +88,7 @@ NativeHead::~NativeHead() {
 
 void NativeHead::unload() {
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
+    if (weights_) strata::kernels::sm86_dense_unregister(weights_);
     if (weights_) strata::kernels::native_q6_k_unpack(weights_);
     if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
     if (scratch_) cudaFree(scratch_);
@@ -175,8 +177,34 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
         if (!to_q4) strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
-        if (status == cudaSuccess && host == nullptr)
-            status = cudaMemcpy(weights, upload_src, bytes, cudaMemcpyHostToDevice);
+        const bool p2_q6k_soa = (host == nullptr) && (load_type == 14) && strata::kernels::sm86_phase2_enabled() &&
+                                !strata::kernels::native_q6_k_packed_enabled() && ((n_in % 256) == 0) && ((n_out % 32) == 0);
+        if (status == cudaSuccess && host == nullptr) {
+            if (p2_q6k_soa) {
+                // Phase 2 Guardrail #1: stream-repack Q6_K output.weight into 4-plane SoA using <= 53 MiB temp scratch
+                // (0 MiB steady-state VRAM overhead, 0 B disk written!).
+                const int64_t row_bytes = (n_in / 256) * 210;
+                const int64_t chunk_rows = std::min<int64_t>(n_out, (56ll << 20) / std::max<int64_t>(1, row_bytes));
+                void* tmp = nullptr;
+                status = cudaMalloc(&tmp, (size_t) (chunk_rows * row_bytes));
+                if (status == cudaSuccess) {
+                    const uint8_t* src_u8 = reinterpret_cast<const uint8_t*>(upload_src);
+                    for (int64_t r0 = 0; status == cudaSuccess && r0 < n_out; r0 += chunk_rows) {
+                        const int64_t nr = std::min<int64_t>(chunk_rows, n_out - r0);
+                        status = cudaMemcpy(tmp, src_u8 + (size_t) r0 * (size_t) row_bytes,
+                                            (size_t) nr * (size_t) row_bytes, cudaMemcpyHostToDevice);
+                        if (status == cudaSuccess) {
+                            strata::kernels::sm86_repack_q6k_soa_chunk(tmp, weights, r0, nr, n_out, n_in, nullptr);
+                            status = cudaGetLastError();
+                        }
+                    }
+                    if (status == cudaSuccess) status = cudaDeviceSynchronize();
+                    cudaFree(tmp);
+                }
+            } else {
+                status = cudaMemcpy(weights, upload_src, bytes, cudaMemcpyHostToDevice);
+            }
+        }
         if (status != cudaSuccess) {
             if (host) cudaFreeHost(host);
             weights = host ? nullptr : weights;
@@ -193,11 +221,17 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = load_type;
+        if (p2_q6k_soa) {
+            strata::kernels::sm86_dense_register(
+                weights_, {strata::kernels::Sm86DenseKind::Q6kSoa, weights_, nullptr, n_in_, n_out_});
+            std::fprintf(stderr, "strata: phase2 Q6_K SoA LM head repacked (%dx%d, %.1f MiB, +0.0 MiB VRAM overhead)\n",
+                         n_out_, n_in_, (double) bytes_ / 1048576.0);
+        }
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
-        if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
+        if (!p2_q6k_soa && host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
             size_t free_b = 0, total_b = 0;
             // Require >= 1.5 GiB VRAM headroom so small-VRAM cards keep their expert slots.
@@ -229,7 +263,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
-    if (weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked in place: those stay in VRAM)
+    strata::kernels::Sm86DenseEntry e_p2{};
+    if (weights_ == nullptr || host_ != nullptr || strata::kernels::sm86_dense_lookup(weights_, e_p2) ||
+        (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr))
+        return false;   // (repacked in place: those stay in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
@@ -257,7 +294,9 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         return false;
     }
     try {
-        if (type_ == 13) {
+        if (strata::kernels::sm86_try_dense_f32(weights_, mixed, logits, n_in_, n_out_, 1, stream)) {
+            // Phase 2 zero-overhead 4-plane SoA Q6_K LM head directly from FP32 mixed!
+        } else if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);

@@ -3099,8 +3099,7 @@ struct PcieAuto {
 uint64_t nibble_max_slot_bytes() {
     const auto& lay = strata::kernels::cpu::expert_layout();
     uint64_t m = lay.max_blob;
-    if (nib::any_on())
-        for (int64_t l = 0; l < lay.n_layers; ++l) m = std::max<uint64_t>(m, nib::slot_bytes(l));
+    for (int64_t l = 0; l < lay.n_layers; ++l) m = std::max<uint64_t>(m, nib::slot_bytes(l));
     return m;
 }
 

@@ -27,6 +27,7 @@
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -220,40 +221,51 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
-    // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
+    // Phase 2 fast path: registered repacked gate/up/down consume FP32 x/gate directly (zero Q8_1 quantize!)
+    Sm86DenseEntry e_g{}, e_u{}, e_d{};
+    const bool p2_g = sm86_dense_lookup(nw.gate_data, e_g) && e_g.n_in == (int) n_embd && e_g.n_out == (int) n_ff;
+    const bool p2_u = sm86_dense_lookup(nw.up_data, e_u) && e_u.n_in == (int) n_embd && e_u.n_out == (int) n_ff;
+    const bool p2_d = sm86_dense_lookup(nw.down_data, e_d) && e_d.n_in == (int) n_ff && e_d.n_out == (int) n_embd;
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
-    if (!x_q8_1) {
+    if ((!p2_g || !p2_u) && !x_q8_1) {
         native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         x_q8_1 = nw.q8_1;
     }
-    // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
-    // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
-    // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
-    const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
-                           (native_mmvq_il_supported(nw.gate_type, n_tok, (int) n_ff) ||
-                            native_mmvq_il_supported(nw.up_type, n_tok, (int) n_ff));
-    if (use_gu_il) {
-        native_q8_1_interleave(x_q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
-        native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-        native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    } else if (!(pair && nw.gate_type == nw.up_type &&
-                 native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff,
-                                  n_tok, stream))) {
-        native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-        native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    bool gu_fused = false;
+    if (p2_g && p2_u && p2_d && sm86_try_shexp_gu_silu(nw.gate_data, nw.up_data, x, gate, (int) n_embd, (int) n_ff, n_tok, stream)) {
+        gu_fused = true;
+    } else if (p2_g && p2_u) {
+        sm86_try_dense_f32(nw.gate_data, x, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        sm86_try_dense_f32(nw.up_data, x, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    } else {
+        const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
+                               ((!p2_g && native_mmvq_il_supported(nw.gate_type, n_tok, (int) n_ff)) ||
+                                (!p2_u && native_mmvq_il_supported(nw.up_type, n_tok, (int) n_ff)));
+        if (use_gu_il) native_q8_1_interleave(x_q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
+        if (p2_g) sm86_try_dense_f32(nw.gate_data, x, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        else if (use_gu_il) native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        else native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        if (p2_u) sm86_try_dense_f32(nw.up_data, x, up, (int) n_embd, (int) n_ff, n_tok, stream);
+        else if (use_gu_il) native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
+        else native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
     const int n = (int) (n_ff * n_tok);
-    if (fused_swiglu_q81_enabled()) {
-        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+    if (p2_d) {
+        if (!gu_fused) native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
+        sm86_try_dense_f32(nw.down_data, gate, out, (int) n_ff, (int) n_embd, n_tok, stream);
     } else {
-        native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
-        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
-    }
-    if (nw.q8_1_il != nullptr && n_tok >= 2 && native_mmvq_il_supported(nw.down_type, n_tok, (int) n_embd)) {
-        native_q8_1_interleave(nw.q8_1, nw.q8_1_il, (int) n_ff, n_tok, stream);
-        native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_1_il, out, (int) n_ff, (int) n_embd, n_tok, stream);
-    } else {
-        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        if (fused_swiglu_q81_enabled()) {
+            native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        } else {
+            native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
+            native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        }
+        if (nw.q8_1_il != nullptr && n_tok >= 2 && native_mmvq_il_supported(nw.down_type, n_tok, (int) n_embd)) {
+            native_q8_1_interleave(nw.q8_1, nw.q8_1_il, (int) n_ff, n_tok, stream);
+            native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_1_il, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        } else {
+            native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        }
     }
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();
@@ -435,20 +447,36 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
 #endif
         {
     // gate and up projections, then silu(gate) * up in place in `gate`
+    Sm86DenseEntry e_g{}, e_u{}, e_d{};
+    const bool p2_g = native_gate && sm86_dense_lookup(native->gate_data, e_g) && e_g.n_in == (int) n_embd && e_g.n_out == (int) n_ff;
+    const bool p2_u = native_up && sm86_dense_lookup(native->up_data, e_u) && e_u.n_in == (int) n_embd && e_u.n_out == (int) n_ff;
+    const bool p2_d = native_down && sm86_dense_lookup(native->down_data, e_d) && e_d.n_in == (int) n_ff && e_d.n_out == (int) n_embd;
     const void* x_q8_1 = (native && native->x_q8_1) ? native->x_q8_1 : nullptr;
-    if ((native_gate || native_up) && !x_q8_1) {
+    if (((native_gate && !p2_g) || (native_up && !p2_u)) && !x_q8_1) {
         native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
         x_q8_1 = native->q8_1;
     }
-    if (native_gate)
-        native_mmvq(native->gate_type, native->gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
-    else
-        gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
-    if (native_up)
-        native_mmvq(native->up_type, native->up_data, x_q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
-    else
-        gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
-    if (native_projection && native_down && fused_swiglu_q81_enabled()) {
+    bool gu_fused_1 = false;
+    if (p2_g && p2_u && p2_d && sm86_try_shexp_gu_silu(native->gate_data, native->up_data, x_f32, gate, (int) n_embd, (int) n_ff, 1, stream)) {
+        gu_fused_1 = true;
+    } else {
+        if (p2_g)
+            sm86_try_dense_f32(native->gate_data, x_f32, gate, (int) n_embd, (int) n_ff, 1, stream);
+        else if (native_gate)
+            native_mmvq(native->gate_type, native->gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
+        else
+            gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
+        if (p2_u)
+            sm86_try_dense_f32(native->up_data, x_f32, up, (int) n_embd, (int) n_ff, 1, stream);
+        else if (native_up)
+            native_mmvq(native->up_type, native->up_data, x_q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
+        else
+            gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+    }
+    if (p2_d) {
+        if (!gu_fused_1) native_swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
+        sm86_try_dense_f32(native->down_data, gate, out, (int) n_ff, (int) n_embd, 1, stream);
+    } else if (native_projection && native_down && fused_swiglu_q81_enabled()) {
         native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
         native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
     } else {

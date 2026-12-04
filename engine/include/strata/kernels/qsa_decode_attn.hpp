@@ -27,9 +27,12 @@ struct QsaAttnPools {
     const int8_t* v_q = nullptr;
     const uint16_t* k_scale = nullptr;  ///< fp16 [page][kv_head][page_size][head_dim / 64]
     const uint16_t* v_scale = nullptr;
-    const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
+    const uint8_t* k_q4 = nullptr;      ///< software INT4 + per-16 UE5M3 [page][kv_head][page_size][144]
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
+    const uint8_t* cold_k_q4 = nullptr; ///< Phase 2: UVA zero-copy pinned DDR4 cold K pool (exclusive mode)
+    const uint8_t* cold_v_q4 = nullptr; ///< Phase 2: UVA zero-copy pinned DDR4 cold V pool (exclusive mode)
+    const int32_t* cold_table = nullptr;///< Phase 2: device page->cold_slot map for zero-sync cold reads
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
