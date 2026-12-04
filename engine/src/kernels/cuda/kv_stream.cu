@@ -139,14 +139,37 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
         hand = (int) (((long long) hand + cut) % n);
         __syncthreads();
     }
-    // 3. re-point the table; the copy kernel fills the slots
+    // 3. re-point the table; the copy kernel fills (or swaps) the slots
     const int placed = got < need ? got : need;
+    const bool excl = (m.n_cold > 0);
     for (int k = threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
         if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
-        if (old >= 0) m.page_table[old] = -1;
+        if (excl) {
+            const int csl = m.cold_table[b];
+            m.miss_cold[k] = csl;
+            m.miss_evict_cold[k] = -1;
+            if (old >= 0) {
+                m.page_table[old] = -1;
+                if (csl >= 0) {
+                    // 1-to-1 in-place swap: `old` takes `b`'s cold slot `csl`, `b` takes `old`'s VRAM slot `sl`
+                    m.cold_table[old] = csl;
+                } else {
+                    const int ec = atomicAdd(&m.ctl[10], 1);
+                    if (ec < (int) m.n_cold) {
+                        m.cold_table[old] = ec;
+                        m.miss_evict_cold[k] = ec;
+                    } else {
+                        m.ctl[3] = 1;
+                    }
+                }
+            }
+            m.cold_table[b] = -1;
+        } else {
+            if (old >= 0) m.page_table[old] = -1;
+        }
         m.slot_block[sl] = b;
         m.slot_stamp[sl] = epoch;
         m.slot_ref[sl] = 1;
@@ -164,26 +187,174 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     }
 }
 
-// One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
+// One block per missed block (grid-stride):
+// - Legacy mirror mode (n_cold == 0): copy block b from identity host copy into VRAM slot sl.
+// - Exclusive mode (n_cold > 0):
+//     * if miss_cold[k] >= 0: in-place 1-to-1 SWAP between VRAM[sl] and DDR4[miss_cold[k]]!
+//     * if miss_cold[k] < 0 and miss_evict_cold[k] >= 0: EVICT VRAM[sl] -> DDR4[miss_evict_cold[k]]!
 __global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
+    const bool excl = (m.n_cold > 0);
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        if (!excl) {
+            for (int a = 0; a < r.n; ++a) {
+                const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+                uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+                for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+            }
+        } else {
+            const long long csl = m.miss_cold[k];
+            if (csl >= 0) {
+                for (int a = 0; a < r.n; ++a) {
+                    uint4* cold_p = reinterpret_cast<uint4*>(const_cast<uint8_t*>(r.src[a]) + csl * r.len[a]);
+                    uint4* hot_p = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+                    for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) {
+                        const uint4 cv = cold_p[i];
+                        const uint4 hv = hot_p[i];
+                        hot_p[i] = cv;
+                        cold_p[i] = hv;
+                    }
+                }
+            } else {
+                const long long ec = m.miss_evict_cold[k];
+                if (ec >= 0) {
+                    for (int a = 0; a < r.n; ++a) {
+                        uint4* cold_p = reinterpret_cast<uint4*>(const_cast<uint8_t*>(r.src[a]) + ec * r.len[a]);
+                        const uint4* hot_p = reinterpret_cast<const uint4*>(r.dst[a] + sl * r.len[a]);
+                        for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) cold_p[i] = hot_p[i];
+                    }
+                }
+            }
         }
+    }
+}
+
+// Exclusive mode: ensure pages being appended (from device step array or host [pos0, pos0+n_tokens)) are in VRAM.
+// For the first n_slots*page_size tokens (894,784 tokens @ 4.80 GiB), page_table[b] >= 0 so need == 0 (instant no-op!).
+__global__ void __launch_bounds__(RT) ensure_append_kernel(KvStreamMap m, const int32_t* __restrict__ steps,
+                                                           int step_stride, int n_steps, int64_t pos0, int64_t n_tok,
+                                                           int page_size) {
+    __shared__ int s_nmiss, s_cut;
+    __shared__ int warp_sums[32];
+    const int epoch = m.ctl[0] + 1;
+    if (threadIdx.x == 0) s_nmiss = 0;
+    __syncthreads();
+    if (steps != nullptr) {
+        for (int i = threadIdx.x; i < n_steps; i += RT) {
+            const int pos = steps[(long long) i * step_stride + kStepPos];
+            if (pos < 0) continue;
+            const int b = pos / page_size;
+            if (b >= m.n_blocks) continue;
+            const int sl = m.page_table[b];
+            if (sl >= 0) {
+                m.slot_stamp[sl] = epoch;
+                m.slot_ref[sl] = 1;
+            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+            }
+        }
+    } else if (n_tok > 0) {
+        const int b0 = (int) (pos0 / page_size);
+        const int b1 = (int) ((pos0 + n_tok - 1) / page_size);
+        for (int b = b0 + threadIdx.x; b <= b1; b += RT) {
+            if (b < 0 || b >= m.n_blocks) continue;
+            const int sl = m.page_table[b];
+            if (sl >= 0) {
+                m.slot_stamp[sl] = epoch;
+                m.slot_ref[sl] = 1;
+            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+            }
+        }
+    }
+    __syncthreads();
+    const int need = s_nmiss;
+    if (need == 0) {
+        if (threadIdx.x == 0) { m.ctl[0] = epoch; m.ctl[2] = 0; }
+        return;
+    }
+    const int n = (int) m.n_slots;
+    int hand = m.ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const bool mine = m.slot_stamp[j] == epoch;
+        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+        int total = 0;
+        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) s_cut = RT;
+        __syncthreads();
+        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            m.miss_slot[got + rank] = j;
+            m.slot_stamp[j] = epoch;
+        } else if (threadIdx.x < cut && !mine) {
+            m.slot_ref[j] = 0;
+        }
+        got += total < want ? total : want;
+        hand = (int) (((long long) hand + cut) % n);
+        __syncthreads();
+    }
+    const int placed = got < need ? got : need;
+    for (int k = threadIdx.x; k < need; k += RT) {
+        const int b = m.miss_block[k];
+        if (k >= placed) { m.page_table[b] = -1; continue; }
+        const int sl = m.miss_slot[k];
+        const int old = m.slot_block[sl];
+        const int csl = m.cold_table[b];
+        m.miss_cold[k] = csl;
+        m.miss_evict_cold[k] = -1;
+        if (old >= 0) {
+            m.page_table[old] = -1;
+            if (csl >= 0) {
+                m.cold_table[old] = csl;
+            } else {
+                const int ec = atomicAdd(&m.ctl[10], 1);
+                if (ec < (int) m.n_cold) {
+                    m.cold_table[old] = ec;
+                    m.miss_evict_cold[k] = ec;
+                } else {
+                    m.ctl[3] = 1;
+                }
+            }
+        }
+        m.cold_table[b] = -1;
+        m.slot_block[sl] = b;
+        m.slot_stamp[sl] = epoch;
+        m.slot_ref[sl] = 1;
+        m.page_table[b] = sl;
+    }
+    if (threadIdx.x == 0) {
+        m.ctl[0] = epoch;
+        m.ctl[1] = hand;
+        m.ctl[2] = placed;
+        if (placed < need) m.ctl[3] = 1;
     }
 }
 
 __global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
-    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
-    for (long long i = i0; i < m.n_slots; i += st) {
-        m.slot_block[i] = -1;
-        m.slot_stamp[i] = -1;
-        m.slot_ref[i] = 0;
+    if (m.n_cold > 0) {
+        // Exclusive mode: pre-map pages 0..n_slots-1 directly into VRAM so the first 895K tokens incur zero PCIe traffic!
+        for (long long i = i0; i < m.n_blocks; i += st) {
+            m.page_table[i] = i < m.n_slots ? (int32_t) i : -1;
+            m.cold_table[i] = -1;
+        }
+        for (long long i = i0; i < m.n_slots; i += st) {
+            m.slot_block[i] = i < m.n_blocks ? (int32_t) i : -1;
+            m.slot_stamp[i] = 0;
+            m.slot_ref[i] = 1;
+        }
+    } else {
+        for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
+        for (long long i = i0; i < m.n_slots; i += st) {
+            m.slot_block[i] = -1;
+            m.slot_stamp[i] = -1;
+            m.slot_ref[i] = 0;
+        }
     }
     if (i0 < kKvCtlInts) m.ctl[i0] = 0;
 }
@@ -231,6 +402,25 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     check("resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
+}
+
+void kv_stream_ensure_append_steps(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                                   const int32_t* steps, int step_stride, int n_steps, const QsaShapes& s,
+                                   void* stream) {
+    if (m.n_cold <= 0 || n_steps <= 0) return;
+    ensure_append_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, steps, step_stride, n_steps, 0, 0, (int) s.page_size);
+    check("ensure_append_steps");
+    copy_kernel<<<32, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    check("ensure_append_copy");
+}
+
+void kv_stream_ensure_append_range(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                                   int64_t pos0, int64_t n_tokens, const QsaShapes& s, void* stream) {
+    if (m.n_cold <= 0 || n_tokens <= 0) return;
+    ensure_append_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, nullptr, 0, 0, pos0, n_tokens, (int) s.page_size);
+    check("ensure_append_range");
+    copy_kernel<<<32, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    check("ensure_append_copy");
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

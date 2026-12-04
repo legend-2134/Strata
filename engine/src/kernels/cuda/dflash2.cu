@@ -186,7 +186,19 @@ __global__ void copy_rows_kernel(const float* __restrict__ in, float* __restrict
 // S = Q K^T in 4 x 4 register tiles (64 threads), the online softmax per query, O += P V in 4 x 8 register tiles (128 threads).
 constexpr int AS = 132;   // smem row stride of the Q / K / V tiles (float4 aligned, conflict-free for the 4 x 4 tiles)
 constexpr int PS = 36;    // stride of the transposed probabilities P[key][query]
-__global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
+__device__ __forceinline__ float4 df2_bf16x4_to_f4(uint2 u) {
+    uint32_t b0 = (u.x & 0xFFFFu) << 16, b1 = u.x & 0xFFFF0000u;
+    uint32_t b2 = (u.y & 0xFFFFu) << 16, b3 = u.y & 0xFFFF0000u;
+    return make_float4(__uint_as_float(b0), __uint_as_float(b1), __uint_as_float(b2), __uint_as_float(b3));
+}
+__device__ __forceinline__ uint16_t df2_f32_to_bf16(float x) {
+    uint32_t bits = __float_as_uint(x);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((bits >> 16) | 64u);
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return (uint16_t) (bits >> 16);
+}
+
+__global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kring, const uint16_t* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
                                                        const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv) {
@@ -226,12 +238,12 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     const int qg_pv = tid >> 4, dg_pv = tid & 15;   // PV: queries qg*4 .. +3, dims dg*8 .. +7
     const int k_end = min(k_begin + kDf2Chunk, nkeys);
     // a tile is 32 keys x 128 dims = 1024 float4: eight per thread, loaded into registers ahead of their use
-    auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
+    auto fetch = [&](int k0, float4 (&reg)[8], const uint16_t* ring, const float* blk) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
+            if (k < nctx) v = df2_bf16x4_to_f4(*reinterpret_cast<const uint2*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4));
             else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * nkv + kvh) * HD + d4 * 4);
             reg[u] = v;
         }
@@ -371,7 +383,7 @@ constexpr int VS_H = 40;    // 16-byte aligned FP16 transposed V[d][t] stride (8
 constexpr int PS_H = 40;    // 16-byte aligned FP16 P[q][t] stride (80 B = 32 keys + 8 pad)
 
 __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
-    const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
+    const float* __restrict__ q, const uint16_t* __restrict__ kring, const uint16_t* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part,
     const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
@@ -418,12 +430,12 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     for (int dt = 0; dt < 4; ++dt) O[dt] = df2_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     const int k_end = min(k_begin + kDf2Chunk, nkeys);
-    auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
+    auto fetch = [&](int k0, float4 (&reg)[8], const uint16_t* ring, const float* blk) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
+            if (k < nctx) v = df2_bf16x4_to_f4(*reinterpret_cast<const uint2*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4));
             else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
             reg[u] = v;
         }
@@ -585,7 +597,7 @@ __device__ __forceinline__ void df2_mma_bf16_m16n8k16(float (&d)[4], uint32_t a0
 constexpr int AS16 = 136;   // 128 bf16 + 8 pad (16-byte aligned, bank-conflict-free)
 constexpr int VS16 = 36;    // 32 bf16 + 4 pad (8-byte aligned)
 __global__ void __launch_bounds__(128) attn_part_tc_kernel(
-    const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
+    const float* __restrict__ q, const uint16_t* __restrict__ kring, const uint16_t* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
     const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv) {
@@ -643,44 +655,40 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     for (int nd = 0; nd < 8; ++nd) { O[nd][0] = 0.0f; O[nd][1] = 0.0f; O[nd][2] = 0.0f; O[nd][3] = 0.0f; }
 
     const int k_end = min(k_begin + kDf2Chunk, nkeys);
-    auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
+    auto fetch = [&](int k0, uint2 (&reg)[8], const uint16_t* ring, const float* blk) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
-            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * nkv + kvh) * HD + d4 * 4);
+            uint2 v = make_uint2(0u, 0u);
+            if (k < nctx) {
+                v = *reinterpret_cast<const uint2*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
+            } else if (k < nkeys) {
+                const float4 f = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * nkv + kvh) * HD + d4 * 4);
+                v = make_uint2(f2bf16x2(f.x, f.y), f2bf16x2(f.z, f.w));
+            }
             reg[u] = v;
         }
     };
-    auto put_k = [&](const float4 (&reg)[8]) {
+    auto put_k = [&](const uint2 (&reg)[8]) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
-            const uint32_t p0 = f2bf16x2(reg[u].x, reg[u].y);
-            const uint32_t p1 = f2bf16x2(reg[u].z, reg[u].w);
-            *reinterpret_cast<uint2*>(&kv_s.K[t * AS16 + d4 * 4]) = make_uint2(p0, p1);
+            *reinterpret_cast<uint2*>(&kv_s.K[t * AS16 + d4 * 4]) = reg[u];
         }
     };
-    auto put_vt = [&](const float4 (&reg)[8]) {
+    auto put_vt = [&](const uint2 (&reg)[8]) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
             const int d0 = d4 * 4;
-            const __nv_bfloat16 b0 = __float2bfloat16_rn(reg[u].x);
-            const __nv_bfloat16 b1 = __float2bfloat16_rn(reg[u].y);
-            const __nv_bfloat16 b2 = __float2bfloat16_rn(reg[u].z);
-            const __nv_bfloat16 b3 = __float2bfloat16_rn(reg[u].w);
-            uint16_t u0, u1, u2, u3;
-            memcpy(&u0, &b0, 2); memcpy(&u1, &b1, 2); memcpy(&u2, &b2, 2); memcpy(&u3, &b3, 2);
-            kv_s.VT[(d0 + 0) * VS16 + t] = u0;
-            kv_s.VT[(d0 + 1) * VS16 + t] = u1;
-            kv_s.VT[(d0 + 2) * VS16 + t] = u2;
-            kv_s.VT[(d0 + 3) * VS16 + t] = u3;
+            kv_s.VT[(d0 + 0) * VS16 + t] = (uint16_t) (reg[u].x & 0xFFFFu);
+            kv_s.VT[(d0 + 1) * VS16 + t] = (uint16_t) (reg[u].x >> 16);
+            kv_s.VT[(d0 + 2) * VS16 + t] = (uint16_t) (reg[u].y & 0xFFFFu);
+            kv_s.VT[(d0 + 3) * VS16 + t] = (uint16_t) (reg[u].y >> 16);
         }
     };
 
-    float4 kreg[8], vreg[8];
+    uint2 kreg[8], vreg[8];
     fetch(k_begin, kreg, kring, kblk);
 
     for (int k0 = k_begin; k0 < k_end; k0 += 32) {
@@ -1429,7 +1437,7 @@ __global__ void norm_rope_qk_kernel(const float* __restrict__ q, const float* __
 
 // the context update's ring write: K norm + rope of (row, head) and the V copy, both into the head-major ring slot pos % slots
 __global__ void kv_ring_kernel(const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ gk, const int32_t* __restrict__ pos,
-                               const float* __restrict__ table, float* __restrict__ kring, float* __restrict__ vring, int slots, int heads, float eps,
+                               const float* __restrict__ table, uint16_t* __restrict__ kring, uint16_t* __restrict__ vring, int slots, int heads, float eps,
                                int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     __shared__ float red[4];
@@ -1446,8 +1454,9 @@ __global__ void kv_ring_kernel(const float* __restrict__ kin, const float* __res
     const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
     const int slot = (int) (pos[r] % slots);
     const size_t at = ((size_t) h * slots + slot) * HD + d;
-    kring[at] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
-    vring[at] = vin[((size_t) r * heads + h) * HD + d];
+    const float k_rot = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
+    kring[at] = df2_f32_to_bf16(k_rot);
+    vring[at] = df2_f32_to_bf16(vin[((size_t) r * heads + h) * HD + d]);
     if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
 }
 
@@ -1695,7 +1704,7 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
     check("copy_rows");
 }
 
-void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+void df2_attention(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
                    int nh, int nkv) {
     const int n_grp = nh / 4;
@@ -1741,7 +1750,7 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
     check("norm_rope_qk");
 }
 
-void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
+void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
     kv_ring_kernel<<<dim3(rows, heads), HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
     check("kv_ring");

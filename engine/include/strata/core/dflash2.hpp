@@ -215,7 +215,7 @@ private:
     int32_t* m_meta_ = nullptr;
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
     float* hp_out_ = nullptr;
-    float *kring_[8] = {}, *vring_[8] = {};
+    uint16_t *kring_[8] = {}, *vring_[8] = {};   ///< fixed 2064-slot BF16 sliding window ring buffer (10.08 MiB/stream)
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128
     double* rope_inv_ = nullptr;   ///< theta^(-2 i / 128), once
     cudaEvent_t ev_hs_[2] = {};     ///< the selector's projection runs beside the head

@@ -245,7 +245,10 @@ struct QsaState {
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim) f32 (null when idx_fp8)
+    bool idx_fp8 = false;            ///< Phase 1: FP8 E4M3 + FP16 scale QSA Indexer (325 MiB @ 1M)
+    uint8_t* idx_pooled_fp8 = nullptr;    ///< (pooled_rows, idx_dim) FP8 E4M3fn codes
+    uint16_t* idx_pooled_scale = nullptr; ///< (pooled_rows,) FP16 per-block scales
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -306,6 +309,8 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// Phase 1: FP8 (E4M3) + FP16 scale QSA Indexer (STRATA_IDX_FP8=1 default; =0 keeps FP32 for recall A/B).
+bool qsa_idx_fp8_enabled();
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

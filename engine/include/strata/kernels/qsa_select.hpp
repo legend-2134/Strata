@@ -123,4 +123,19 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 
+/// Phase 1: FP8 (E4M3) + FP16 per-block scale QSA Indexer scoring (325 MiB VRAM @ 1M across 10 layers).
+/// Handles arbitrary nq (1..512+) in a single launch with 128B/warp coalesced FP8 reads.
+void qsa_block_scores_fp8(const uint8_t* pooled_fp8, const uint16_t* pooled_scale, const float* dead,
+                          const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                          const QsaShapes& s, float* scores, void* stream, int64_t active_blocks = -1);
+
+struct QsaScoreRowsFp8 {
+    const uint8_t* pooled_fp8[8] = {};
+    const uint16_t* pooled_scale[8] = {};
+    const float* dead[8] = {};
+    int n = 0;
+};
+void qsa_block_scores_fp8_rows(const QsaScoreRowsFp8& rows, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+
 }  // namespace strata::kernels

@@ -129,4 +129,16 @@ bool ple_block_available();
 /// the floats iq4nl_dequant_row writes (d times the code's value, one multiply), on `stream`.
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
 
+struct PleConsts;
+/// Phase 1 Refinement #2: pin/map the host Engram table (10.73 GiB MADV_HUGEPAGE DDR4) via
+/// cudaHostRegister(Portable | Mapped) + cudaHostGetDevicePointer for zero-copy PCIe Gen4 x16 GPU gather.
+bool ple_register_zerocopy(const void* host_ptr, uint64_t bytes, const uint8_t** dev_ptr);
+void ple_unregister_zerocopy(const void* host_ptr);
+/// Single static-graph-capturable zero-copy GPU gather + Q4_0 dequant kernel for blk.1 Engram.
+/// Computes the 8 bigram + 8 trigram hashes on GPU from d_tokens[T] + d_prev2[T*2] (oldest first per row),
+/// reads 16 scattered Q4_0 rows per token via ld.global.nc over PCIe Gen4 x16, and writes d_ple_out[T][NG_N_EMBD].
+void ple_zero_copy_gather_q4_0(const uint8_t* d_table, uint64_t n_rows, uint32_t row_bytes,
+                               const int32_t* d_tokens, const int32_t* d_prev2, int T,
+                               const PleConsts& c, float* d_ple_out, void* stream);
+
 }  // namespace strata::kernels

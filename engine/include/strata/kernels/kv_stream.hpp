@@ -64,20 +64,26 @@ inline KvHostPools kv_hybrid_v_half(const KvHostPools& h) {
 
 /// The residency map of a streamed layer, all device memory at fixed addresses (the graphs bake them in).
 struct KvStreamMap {
-    int32_t* page_table = nullptr;  ///< (n_blocks,) block -> slot, or -1
-    int32_t* slot_block = nullptr;  ///< (n_slots,) slot -> block, or -1
-    int32_t* slot_stamp = nullptr;  ///< (n_slots,) the resolve epoch that last used the slot
-    int32_t* slot_ref = nullptr;    ///< (n_slots,) clock reference bit
-    int32_t* ctl = nullptr;         ///< kKvCtlInts: epoch, hand, misses of the last call, overflow, u64 counters
-    int32_t* miss_block = nullptr;  ///< (n_slots,)
-    int32_t* miss_slot = nullptr;   ///< (n_slots,)
+    int32_t* page_table = nullptr;       ///< (n_blocks,) block -> VRAM slot, or -1
+    int32_t* slot_block = nullptr;       ///< (n_slots,) VRAM slot -> block, or -1
+    int32_t* slot_stamp = nullptr;       ///< (n_slots,) the resolve epoch that last used the slot
+    int32_t* slot_ref = nullptr;         ///< (n_slots,) clock reference bit
+    int32_t* ctl = nullptr;              ///< kKvCtlInts: [0] epoch [1] hand [2] misses [3] overflow [4..9] u64 stats [10] cold_bump
+    int32_t* miss_block = nullptr;       ///< (n_slots,)
+    int32_t* miss_slot = nullptr;        ///< (n_slots,)
+    int32_t* cold_table = nullptr;       ///< (n_blocks,) block -> pinned DDR4 cold slot, or -1 (exclusive mode)
+    int32_t* miss_cold = nullptr;        ///< (n_slots,) cold slot of missed block (-1 = brand-new append page)
+    int32_t* miss_evict_cold = nullptr;  ///< (n_slots,) cold slot to evict victim into (-1 = victim unused or swapped)
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
+    int64_t n_cold = 0;                  ///< > 0: exclusive VRAM hot + pinned DDR4 cold spillover (1.25 GiB @ 1M)
 };
 
-inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
-/// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
-inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
+inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls; [10] cold_bump
+/// Bytes of the map's arrays besides the page table: 7 per-slot ints + 1 per-block cold_table + ctl.
+inline uint64_t kv_stream_map_bytes(int64_t n_slots, int64_t n_blocks = 0) {
+    return (uint64_t) n_slots * 4 * 7 + (uint64_t) n_blocks * 4 + kKvCtlInts * 4;
+}
 
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
@@ -88,6 +94,14 @@ void kv_stream_reset(const KvStreamMap& m, void* stream);
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
+
+/// Exclusive VRAM hot + pinned DDR4 cold mode (m.n_cold > 0): ensure pages written by append steps/range
+/// are resident in VRAM before kv_append writes them (0-copy no-op for the first n_slots*page_size tokens!).
+void kv_stream_ensure_append_steps(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                                   const int32_t* steps, int step_stride, int n_steps, const QsaShapes& s,
+                                   void* stream);
+void kv_stream_ensure_append_range(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                                   int64_t pos0, int64_t n_tokens, const QsaShapes& s, void* stream);
 
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);

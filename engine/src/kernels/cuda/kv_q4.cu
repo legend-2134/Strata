@@ -2,6 +2,7 @@
 // (from PR #21 by code-martin; KV-streaming integration and the deterministic group maximum added on merge).
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/fp8_e4m3.hpp"
 #include "strata/kernels/kv_stream.hpp"
 
 #include <cuda_fp16.h>
@@ -68,35 +69,39 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
     for (int i = 0; i < el_w; ++i) row_dst[i * warp_size + lane] = reg[i];
 }
 
-// One 32-value group in one warp (lane = element), ggml's q4_0: d = (the value of largest |x|) / -8,
-// q = clamp(trunc(x / d + 8.5), 0, 15). Returns the scale bits; `byte` is lane t's packed byte for t < 16
-// (element t in the low nibble, t + 16 in the high one). Ties in |x| resolve to the larger value in EVERY lane,
-// so all lanes agree on d (a plain `a > amax` could leave lanes with opposite signs and one block two scales).
-__device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
-    float amax = fabsf(x), mval = x;
+// Phase 1 Bug 4: Software bit-packed INT4 (uint32_t = 8 values) + per-16-element FP8 (E4M3) scale.
+// Exact 144-byte, 16-byte-aligned row layout for head_dim = 256 (0.5625 B/elem = 5,760 B/token across 10 layers):
+//   [0..127]  : 32 x uint32_t packed INT4 (nibble k in bits 4k..4k+3 holds q in [0..15] representing q - 8)
+//   [128..143]: 16 x uint8_t  positive FP8 (E4M3fn) scale, one per 16 elements (2 uint32_t words).
+// One warp (32 lanes) quantizes 2 consecutive 16-element groups (group 2*b and 2*b+1).
+__device__ __forceinline__ void q4_fp8_group16(float x, int lane, uint32_t& packed8, uint8_t& scale_fp8) {
+    float amax = fabsf(x);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
-        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
-        if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
-    }
-    const float d = mval / -8.0f;
-    const float id = d != 0.0f ? 1.0f / d : 0.0f;
-    int q = __float2int_rz(x * id + 8.5f);
-    const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
-    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
-    byte = (uint8_t) (qc | (qhi << 4));
-    (void) lane;
-    return f16_from_f32(d);
+    for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    scale_fp8 = kv_scale_fp8_from_f32(amax * (1.0f / 7.5f));
+    const float d = kv_scale_fp8_to_f32(scale_fp8);
+    const float id = d > 0.0f ? (1.0f / d) : 0.0f;
+    int q = __float2int_rn(x * id) + 8;
+    const uint32_t nib = (uint32_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
+    // Pack each contiguous 8-lane sub-group (lanes 0..7, 8..15, 16..23, 24..31) into one uint32_t
+    const int sub8 = lane & 7;
+    uint32_t w = nib << (4 * sub8);
+    w |= __shfl_xor_sync(0xffffffffu, w, 1);
+    w |= __shfl_xor_sync(0xffffffffu, w, 2);
+    w |= __shfl_xor_sync(0xffffffffu, w, 4);
+    packed8 = w;
 }
 
-__device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, int lane, uint16_t d, uint8_t byte) {
-    block_q4_0* blk = reinterpret_cast<block_q4_0*>(pool + row * (long long) sizeof(block_q4_0) * 8) + b;
-    if (lane == 0) blk->d = d;
-    if (lane < 16) blk->qs[lane] = byte;
+__device__ __forceinline__ void q4_fp8_store(uint8_t* pool, long long row, int b, int lane, uint32_t packed8,
+                                             uint8_t scale_fp8) {
+    uint8_t* dst = pool + row * 144ll;
+    // 4 uint32_t words per 32-element block b (lanes 0, 8, 16, 24 write words b*4 + 0..3)
+    if ((lane & 7) == 0) reinterpret_cast<uint32_t*>(dst)[b * 4 + (lane >> 3)] = packed8;
+    // 2 FP8 scales per 32-element block b (lanes 0 and 16 write scales b*2 + 0, b*2 + 1)
+    if ((lane & 15) == 0) dst[128 + b * 2 + (lane >> 4)] = scale_fp8;
 }
 
-// One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
+// One block = one 32-value pair of 16-element groups of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
 __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     int step_stride, int planes,
@@ -108,13 +113,14 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const long long step_off = (long long) step_idx * kv_heads * head_dim;
     const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
-    uint8_t byte;
-    const uint16_t d = q4_group(x, t, byte);
+    uint32_t packed8;
+    uint8_t s8;
+    q4_fp8_group16(x, t, packed8, s8);
     const long long page = (long long) table[pos / page_size];
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+    if (page >= 0) q4_fp8_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, packed8, s8);
     if (host.k_q4 != nullptr)
-        q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
-                 d, byte);
+        q4_fp8_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
+                     packed8, s8);
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
@@ -128,13 +134,14 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
     const bool is_v = is_v_grid != 0;
     const float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th];
-    uint8_t byte;
-    const uint16_t d = q4_group(x, th, byte);
+    uint32_t packed8;
+    uint8_t s8;
+    q4_fp8_group16(x, th, packed8, s8);
     const long long page = (long long) table[pos / page_size];
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
-    if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
-    if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
+    if (page >= 0) q4_fp8_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, packed8, s8);
+    if (host.k_q4 != nullptr) q4_fp8_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, packed8, s8);
+    if (stage.k_q4 != nullptr) q4_fp8_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, packed8, s8);
 }
 
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths)
@@ -144,7 +151,6 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
                                     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int blocks_per_head = head_dim / QK4_0;                        // 8
-    const int bytes_per_head = blocks_per_head * sizeof(block_q4_0);    // 144
     const long long total_blocks = n_ids * kv_heads * blocks_per_head;
 
     const long long blk_idx = (long long) blockIdx.x * blockDim.y + threadIdx.y;
@@ -160,16 +166,16 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     const long long page = (long long) table[cell / page_size];
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
 
-    const block_q4_0* k_blk = reinterpret_cast<const block_q4_0*>(k_q4 + row * bytes_per_head) + b;
-    const block_q4_0* v_blk = reinterpret_cast<const block_q4_0*>(v_q4 + row * bytes_per_head) + b;
-    const float kd = f32_from_f16(k_blk->d);
-    const float vd = f32_from_f16(v_blk->d);
-    const int j = t < 16 ? t : (t - 16);
-    const uint8_t k_byte = k_blk->qs[j];
-    const uint8_t v_byte = v_blk->qs[j];
-    const int kq = (t < 16) ? ((k_byte & 0x0F) - 8) : ((k_byte >> 4) - 8);
-    const int vq = (t < 16) ? ((v_byte & 0x0F) - 8) : ((v_byte >> 4) - 8);
-    const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
+    const uint8_t* kr = k_q4 + row * 144ll;
+    const uint8_t* vr = v_q4 + row * 144ll;
+    const int d0 = b * QK4_0 + t;
+    const uint32_t kw = reinterpret_cast<const uint32_t*>(kr)[d0 >> 3];
+    const uint32_t vw = reinterpret_cast<const uint32_t*>(vr)[d0 >> 3];
+    const float kd = kv_scale_fp8_to_f32(kr[128 + (d0 >> 4)]);
+    const float vd = kv_scale_fp8_to_f32(vr[128 + (d0 >> 4)]);
+    const int kq = (int) ((kw >> (4 * (d0 & 7))) & 0x0Fu) - 8;
+    const int vq = (int) ((vw >> (4 * (d0 & 7))) & 0x0Fu) - 8;
+    const long long dst_offset = ((id * kv_heads + h) * head_dim) + d0;
     k_scratch[dst_offset] = f16_from_f32((float) kq * kd);
     v_scratch[dst_offset] = f16_from_f32((float) vq * vd);
 }

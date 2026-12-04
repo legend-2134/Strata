@@ -70,6 +70,7 @@
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/nvme_prefix_cache.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -7494,6 +7495,20 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
+        // Phase 1: Global 1,048,576-token QSA budget shared dynamically across active --serve --batch slots
+        // (e.g. --max-context 1048576 --batch 8 -> 8 x 131,072 [128K] slots, matching solo session carving).
+        if (o.serve && o.batch > 1 && o.max_context >= 262144) {
+            const int64_t per_slot_ctx = std::max<int64_t>(4096, ((o.max_context / o.batch) & ~(int64_t) 63));
+            const int64_t cur_res = strata::core::qsa_kv_resident();
+            if (cur_res > 0) {
+                const int64_t per_slot_res = std::max<int64_t>(strata::core::qsa_kv_resident_min(),
+                                                               ((cur_res / o.batch) & ~(int64_t) 63));
+                strata::core::qsa_set_kv_resident(per_slot_res >= per_slot_ctx ? 0 : per_slot_res);
+            }
+            std::fprintf(stderr, "strata generate: global context %lld partitioned across --batch %d -> %lld tokens/slot\n",
+                         (long long) o.max_context, o.batch, (long long) per_slot_ctx);
+            o.max_context = per_slot_ctx;
+        }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
@@ -7505,7 +7520,7 @@ int main(int argc, char** argv) {
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM\n",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * strata::kernels::qsa_real_shapes().page_size),
                          (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
@@ -23291,9 +23306,27 @@ int main(int argc, char** argv) {
             if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
         }
         const Clock::time_point tp0 = Clock::now();
-        if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            return 1;
+        int64_t restored_pos = 0;
+        if (!multi_gpu && n_batched >= strata::core::NvmePrefixCacheConfig::kBlockTokens) {
+            (void) strata::core::nvme_prefix_restore(ss, g, o.tokens.data(), n_batched, &restored_pos);
+        }
+        if (restored_pos < n_batched) {
+            constexpr int64_t kSeg = strata::core::NvmePrefixCacheConfig::kBlockTokens;
+            int64_t cur = restored_pos;
+            while (cur < n_batched) {
+                const int64_t next_b = ((cur / kSeg) + 1) * kSeg;
+                const int64_t seg_end = (!multi_gpu && strata::core::nvme_prefix_detail::enabled() && next_b <= n_batched)
+                                            ? next_b
+                                            : n_batched;
+                if (!prefill.run(o.tokens.data() + cur, seg_end - cur, cur, err)) {
+                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    return 1;
+                }
+                cur = seg_end;
+                if (!multi_gpu && (cur % kSeg) == 0) {
+                    (void) strata::core::nvme_prefix_save_16k(ss, g, o.tokens.data(), cur);
+                }
+            }
         }
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
@@ -24282,6 +24315,29 @@ int main(int argc, char** argv) {
                     if (f == nullptr || std::fwrite(row.data(), sizeof(float), row.size(), f) != row.size())
                         std::fprintf(stderr, "strata generate: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", fl);
                     if (f) std::fclose(f);
+                }
+            }
+            if (const char* fal = std::getenv("STRATA_DUMP_ALL_LOGITS")) {
+                static std::FILE* f_all = nullptr;
+                static int64_t dumped_rows = 0;
+                if (f_all == nullptr) {
+                    f_all = std::fopen(fal, "wb");
+                    if (f_all == nullptr)
+                        std::fprintf(stderr, "strata generate: STRATA_DUMP_ALL_LOGITS: cannot write %s\n", fal);
+                }
+                if (f_all != nullptr) {
+                    std::vector<float> row((size_t) ver.vocab());
+                    for (int i = 0; i <= a && dumped_rows < max_new; ++i) {
+                        if (ver.copy_logits(i, row.data()) &&
+                            std::fwrite(row.data(), sizeof(float), row.size(), f_all) == row.size()) {
+                            ++dumped_rows;
+                        } else {
+                            std::fprintf(stderr, "strata generate: STRATA_DUMP_ALL_LOGITS: write failed at row %lld\n",
+                                         (long long) dumped_rows);
+                            break;
+                        }
+                    }
+                    std::fflush(f_all);
                 }
             }
             // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the

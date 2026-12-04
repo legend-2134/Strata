@@ -11,6 +11,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/fp8_e4m3.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -99,7 +100,7 @@ struct Smem {
     using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
     static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
     static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
-    static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
+    static constexpr int NG = KV_MODE == 4 ? (HD / 16) : 4;        // scale groups per row (INT4/FP8: 16 of 16, else 4 of 64)
     __half qh[16][QS];
     __half ql[16][QS];
     // int8 K/V (mode 1): K is read only by the scores and V only by p.v, so they share one buffer - V is stored over K
@@ -217,36 +218,37 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
         if constexpr (KV_MODE == 4) {
-            // q4_0 K and V: one (K or V, cell, block) per item - the block's 16 code bytes (2-byte aligned: eight
-            // 16-bit loads) become 32 exact int8 codes (element j in the low nibble of byte j, j + 16 in the high
-            // one), its fp16 scale goes to ks/vs
-            constexpr int BLKS = HD / QK4_0;
-            constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
+            // Phase 1 Bug 4: Software INT4 (uint32_t = 8 values) + per-16 FP8 (E4M3) scale (144 B/head, 16-byte aligned).
+            // One item loads 16 B (uint4 = 4 uint32_t = 32 INT4 values = 2 groups of 16) + 2 FP8 scales.
+            constexpr int BLKS = HD / 32;   // 8 x 32-element slices
             for (int i = t; i < 2 * CH * BLKS; i += THREADS) {
                 const int kv = i / (CH * BLKS), rem = i % (CH * BLKS), c = rem / BLKS, b = rem % BLKS;
                 const long long r = S.row[c];
                 uint4 lo = make_uint4(0, 0, 0, 0), hi = make_uint4(0, 0, 0, 0);
-                float d = 0.0f;
+                float d0 = 0.0f, d1 = 0.0f;
                 if (r >= 0) {
-                    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((kv == 0 ? p.k_q4 : p.v_q4) + r * BYTES) + b;
-                    d = __half2float(__ushort_as_half(__ldg(&blk->d)));
-                    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs);
-                    uint32_t w[4];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        w[j] = (uint32_t) __ldg(q16 + 2 * j) | ((uint32_t) __ldg(q16 + 2 * j + 1) << 16);
-                    // per byte: the low nibble minus 8 is element j, the high one minus 8 element j + 16
-                    lo = make_uint4(__vsub4(w[0] & 0x0F0F0F0Fu, 0x08080808u), __vsub4(w[1] & 0x0F0F0F0Fu, 0x08080808u),
-                                    __vsub4(w[2] & 0x0F0F0F0Fu, 0x08080808u), __vsub4(w[3] & 0x0F0F0F0Fu, 0x08080808u));
-                    hi = make_uint4(__vsub4((w[0] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
-                                    __vsub4((w[1] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
-                                    __vsub4((w[2] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
-                                    __vsub4((w[3] >> 4) & 0x0F0F0F0Fu, 0x08080808u));
+                    const uint8_t* row_ptr = (kv == 0 ? p.k_q4 : p.v_q4) + r * 144ll;
+                    const uint4 w4 = __ldg(reinterpret_cast<const uint4*>(row_ptr) + b);
+                    d0 = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + b * 2 + 0));
+                    d1 = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + b * 2 + 1));
+                    auto unpack8 = [](uint32_t w) -> uint2 {
+                        const uint32_t a = (w & 0x0000000Fu) | ((w & 0x000000F0u) << 4)
+                                         | ((w & 0x00000F00u) << 8) | ((w & 0x0000F000u) << 12);
+                        const uint32_t u = w >> 16;
+                        const uint32_t b4 = (u & 0x0000000Fu) | ((u & 0x000000F0u) << 4)
+                                          | ((u & 0x00000F00u) << 8) | ((u & 0x0000F000u) << 12);
+                        return make_uint2(__vsub4(a, 0x08080808u), __vsub4(b4, 0x08080808u));
+                    };
+                    const uint2 u0 = unpack8(w4.x), u1 = unpack8(w4.y);
+                    const uint2 u2 = unpack8(w4.z), u3 = unpack8(w4.w);
+                    lo = make_uint4(u0.x, u0.y, u1.x, u1.y);
+                    hi = make_uint4(u2.x, u2.y, u3.x, u3.y);
                 }
-                int8_t* dst = kv == 0 ? &S.kv.k[c][b * QK4_0] : &S.kv.v[c][b * QK4_0];
+                int8_t* dst = kv == 0 ? &S.kv.k[c][b * 32] : &S.kv.v[c][b * 32];
                 reinterpret_cast<uint4*>(dst)[0] = lo;
                 reinterpret_cast<uint4*>(dst)[1] = hi;
-                (kv == 0 ? S.ks : S.vs)[c][b] = d;
+                (kv == 0 ? S.ks : S.vs)[c][b * 2 + 0] = d0;
+                (kv == 0 ? S.ks : S.vs)[c][b * 2 + 1] = d1;
             }
         } else {
             constexpr int KPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::KElem) / 16;   // per K row
@@ -262,22 +264,26 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 }
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.k[c][0]) + pc * 16) = kx;
             }
-            if constexpr (KV_MODE == 3) {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row
-                constexpr int BLKS = HD / QK4_0;
-                constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
+            if constexpr (KV_MODE == 3) {   // V: dequantize INT4/FP8-scale rows straight into fp16 V
+                constexpr int BLKS = HD / 32;
                 for (int i = t; i < CH * BLKS; i += THREADS) {
                     const int c = i / BLKS, b = i % BLKS;
                     const long long r = S.row[c];
 #pragma unroll
-                    for (int j = 0; j < QK4_0; ++j) S.kv.v[c][b * QK4_0 + j] = __half(0);
+                    for (int j = 0; j < 32; ++j) S.kv.v[c][b * 32 + j] = __half(0);
                     if (r >= 0) {
-                        const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + r * BYTES) + b;
-                        const float d = __half2float(__ushort_as_half(blk->d));
+                        const uint8_t* row_ptr = p.v_q4 + r * 144ll;
+                        const uint4 w4 = __ldg(reinterpret_cast<const uint4*>(row_ptr) + b);
+                        const float d0 = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + b * 2 + 0));
+                        const float d1 = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + b * 2 + 1));
+                        const uint32_t ws[4] = {w4.x, w4.y, w4.z, w4.w};
 #pragma unroll
-                        for (int j = 0; j < QK4_0 / 2; ++j) {
-                            S.kv.v[c][b * QK4_0 + j] = __float2half_rn((float) ((int)(blk->qs[j] & 0x0F) - 8) * d);
-                            S.kv.v[c][b * QK4_0 + j + QK4_0 / 2] =
-                                __float2half_rn((float) ((int)(blk->qs[j] >> 4) - 8) * d);
+                        for (int wi = 0; wi < 4; ++wi) {
+                            const float sc = wi < 2 ? d0 : d1;
+                            const uint32_t w = ws[wi];
+#pragma unroll
+                            for (int k = 0; k < 8; ++k)
+                                S.kv.v[c][b * 32 + wi * 8 + k] = __float2half_rn((float) ((int)((w >> (4 * k)) & 0x0Fu) - 8) * sc);
                         }
                     }
                 }
@@ -1605,22 +1611,26 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
 #pragma unroll
             for (int s = 0; s < KPT; ++s)
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.k[kc[s]][0]) + kp[s] * 16) = kx[s];
-            if constexpr (KV_MODE == 3) {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row
-                constexpr int BLKS = HD / QK4_0;
-                constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
+            if constexpr (KV_MODE == 3) {   // V: dequantize INT4/FP8-scale rows straight into fp16 V
+                constexpr int BLKS = HD / 32;
                 for (int i = t; i < CH * BLKS; i += THREADS) {
                     const int c = i / BLKS, b = i % BLKS;
                     const long long r = S.row[rbuf][c];
 #pragma unroll
-                    for (int j = 0; j < QK4_0; ++j) S.v[c][b * QK4_0 + j] = __half(0);
+                    for (int j = 0; j < 32; ++j) S.v[c][b * 32 + j] = __half(0);
                     if (r >= 0) {
-                        const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + r * BYTES) + b;
-                        const float d = __half2float(__ushort_as_half(blk->d));
+                        const uint8_t* row_ptr = p.v_q4 + r * 144ll;
+                        const uint4 w4 = __ldg(reinterpret_cast<const uint4*>(row_ptr) + b);
+                        const float d0 = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + b * 2 + 0));
+                        const float d1 = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + b * 2 + 1));
+                        const uint32_t ws[4] = {w4.x, w4.y, w4.z, w4.w};
 #pragma unroll
-                        for (int j = 0; j < QK4_0 / 2; ++j) {
-                            S.v[c][b * QK4_0 + j] = __float2half_rn((float) ((int)(blk->qs[j] & 0x0F) - 8) * d);
-                            S.v[c][b * QK4_0 + j + QK4_0 / 2] =
-                                __float2half_rn((float) ((int)(blk->qs[j] >> 4) - 8) * d);
+                        for (int wi = 0; wi < 4; ++wi) {
+                            const float sc = wi < 2 ? d0 : d1;
+                            const uint32_t w = ws[wi];
+#pragma unroll
+                            for (int k = 0; k < 8; ++k)
+                                S.v[c][b * 32 + wi * 8 + k] = __float2half_rn((float) ((int)((w >> (4 * k)) & 0x0Fu) - 8) * sc);
                         }
                     }
                 }

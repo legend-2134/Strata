@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/fp8_e4m3.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/geometry.hpp"
@@ -62,19 +63,14 @@ __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long
     for (int j = 0; j < 8; ++j) out[j] = (float) c[j] * sc;
 }
 __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
-    constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
-    const int b = d0 / QK4_0;
-    const int rem = d0 % QK4_0;
-    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((value ? p.v_q4 : p.k_q4) + row * bytes_per_head) + b;
-    const float d = __half2float(__ushort_as_half(blk->d));
-    const int j = (rem == 0 || rem == 16) ? 0 : 8;
-    const uint8_t* bytes = blk->qs + j;
-    if (rem < 16) {
+    // Phase 1 Bug 4: Software INT4 (uint32_t = 8 values) + per-16 FP8 (E4M3) scale (144 B/head, 16-byte aligned).
+    const uint8_t* row_ptr = (value ? p.v_q4 : p.k_q4) + row * 144ll;
+    const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(row_ptr + (d0 >> 1)));
+    const float d = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + (d0 >> 4)));
+    const float neg8d = -8.0f * d;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] & 0x0F) - 8) * d;
-    } else {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
+    for (int k = 0; k < 8; ++k) {
+        out[k] = fmaf((float) ((w >> (4 * k)) & 0x0Fu), d, neg8d);
     }
 }
 template <int KV_MODE>
@@ -310,15 +306,11 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         } else if constexpr (KV_MODE == 1) {
             const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
             v = (float) p.v_q[srow[c] * HD + t] * sc;
-        } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
-            constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
-            const int b = t / QK4_0;
-            const int rem = t % QK4_0;
-            const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + srow[c] * bytes_per_head) + b;
-            const float d = __half2float(__ushort_as_half(blk->d));
-            const int j = rem < 16 ? rem : (rem - 16);
-            const uint8_t byte = blk->qs[j];
-            const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
+        } else {   // modes 2 and 3: V is rotated software INT4 + per-16 FP8 scale (144 B/head)
+            const uint8_t* row_ptr = p.v_q4 + srow[c] * 144ll;
+            const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(row_ptr) + (t >> 3));
+            const float d = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + (t >> 4)));
+            const int nibble = (int) ((w >> (4 * (t & 7))) & 0x0Fu) - 8;
             v = (float) nibble * d;
         }
 #pragma unroll
@@ -565,15 +557,11 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     } else if constexpr (KV_MODE == 1) {
         const float sc = __half2float(__ushort_as_half(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
         return (float) p.v_q[row * HD + d] * sc;
-    } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
-        constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
-        const int b = d / QK4_0;
-        const int rem = d % QK4_0;
-        const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + row * bytes_per_head) + b;
-        const float dd = __half2float(__ushort_as_half(blk->d));
-        const int j = rem < 16 ? rem : (rem - 16);
-        const uint8_t byte = blk->qs[j];
-        const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
+    } else {   // modes 2 and 3: V is rotated software INT4 + per-16 FP8 scale (144 B/head)
+        const uint8_t* row_ptr = p.v_q4 + row * 144ll;
+        const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(row_ptr) + (d >> 3));
+        const float dd = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + (d >> 4)));
+        const int nibble = (int) ((w >> (4 * (d & 7))) & 0x0Fu) - 8;
         return (float) nibble * dd;
     }
 }

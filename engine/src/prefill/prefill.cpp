@@ -1751,7 +1751,7 @@ bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != n
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if (q0.kv_mode != 1) return;
+    if (q0.kv_mode != 1 || q0.map.n_cold > 0) return;   // exclusive hot+cold uses VRAM directly + kv_stream_resolve (saves 576 MiB!)
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
     own.owned = o_borrowed.owned;
@@ -4589,7 +4589,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             for (int64_t l = layer; l < LE; ++l) {
                 if (!core::is_qsa_layer(g, l)) continue;
                 const core::QsaState& state = ss.qsa_states[ordinal];
-                if (state.kv_mode != 1) { ++ordinal; continue; }
+                if (state.kv_mode != 1 || state.map.n_cold > 0) { ++ordinal; continue; }
                 // Reuse one KV pool only after its last attention reader completes. The next layer's
                 // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
                 if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
@@ -5234,7 +5234,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    const bool staged = st.kv_mode == 1;
+                    const bool excl_cold = st.kv_mode == 1 && st.map.n_cold > 0;
+                    const bool staged = st.kv_mode == 1 && !excl_cold;
+                    if (excl_cold) {
+                        strata::kernels::kv_stream_ensure_append_range(st.map, core::qsa_attn_pools(st), st.host,
+                                                                       core::qsa_kv_format(st), p0, T, s, m.cs);
+                    }
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
@@ -5261,7 +5266,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
 #endif
                     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
-                    const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+                    const strata::kernels::KvHostPools* host_w = (host_by_dma || excl_cold) ? nullptr : &st.host;
                     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
                         strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
@@ -5309,7 +5314,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
+                                                                st.idx_pooled_fp8, st.idx_pooled_scale};
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
                     // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
@@ -5351,7 +5357,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const uint64_t tp_bytes = (uint64_t) m.T * ZV * sizeof(float);
                     const int64_t tp_nbid = T > 0 ? (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] : 0;
-                    const bool tp_ok = tp_on && tp_nbid + 1 >= tp_min &&
+                    const bool tp_ok = !st.idx_fp8 && tp_on && tp_nbid + 1 >= tp_min &&
                                        strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
                                                                           m.attn, tp_bytes, m.cs);
 #endif
@@ -5371,7 +5377,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                              steps0, nb, m.sel_batch, m.max_blocks, s,
                                                                              m.sel_scores, m.attn, tp_bytes, m.cs, active);
 #endif
-                        if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                        if (st.idx_fp8) {
+                            strata::kernels::qsa_block_scores_fp8(st.idx_pooled_fp8, st.idx_pooled_scale, st.idx_dead,
+                                                                  m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, s,
+                                                                  m.sel_scores, m.cs, active);
+                        } else if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                              m.cs, active)))
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
@@ -5527,9 +5537,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
-                                       strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                                                    m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
+                    const bool excl_spill = excl_cold && (p0 + T > st.n_slots * s.page_size);
+                    bool gated = false;
+                    if (excl_spill) {
+                        const int64_t sub = 16;
+                        for (int64_t t0 = 0; t0 < T; t0 += sub) {
+                            const int64_t nb = std::min(sub, T - t0);
+                            strata::kernels::kv_stream_resolve(st.map, pools, st.host, core::qsa_kv_format(st),
+                                                               m.sel_ids + t0 * m.cap,
+                                                               m.steps_dev + t0 * strata::kernels::kStepCount,
+                                                               nb, m.cap, s, m.cs);
+                            if (old_attn || !strata::kernels::qsa_prompt_attn_batch(
+                                                m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
+                                                m.steps_dev + t0 * strata::kernels::kStepCount, m.cap, s,
+                                                m.attn + t0 * kQW, nb, m.cs))
+                                strata::kernels::qsa_decode_attn_batch(
+                                    m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
+                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap, s, m.attn_scratch,
+                                    m.attn + t0 * kQW, nb, m.cs);
+                        }
+                    } else {
+                    gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                            strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
+                                                                         m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
                     {
                         static bool told = false;   // once: which of the two fusions this run took
                         if (!told) {
@@ -5556,6 +5586,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
                                                                    s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
                         }
+                    }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
@@ -9339,7 +9370,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
-                        const bool staged = st.kv_mode == 1;
+                        const bool excl_cold = st.kv_mode == 1 && st.map.n_cold > 0;
+                        const bool staged = st.kv_mode == 1 && !excl_cold;
+                        if (excl_cold) {
+                            strata::kernels::kv_stream_ensure_append_range(st.map, core::qsa_attn_pools(st), st.host,
+                                                                           core::qsa_kv_format(st), p0, T, s, cs);
+                        }
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
                             strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
@@ -9353,7 +9389,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
 #endif
                         const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
-                        const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+                        const strata::kernels::KvHostPools* host_w = (host_by_dma || excl_cold) ? nullptr : &st.host;
                         if (st.kv_hybrid) {
                             // streamed: each half writes its part of the host copy and of the staging pool
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
@@ -9398,7 +9434,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, cs);
                             rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
-                        const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
+                                                                st.idx_pooled_fp8, st.idx_pooled_scale};
                         pt.mark(kPfQsaIdx, cs);
                         try {
                             static const bool per_token = std::getenv("STRATA_INDEXER_PER_TOKEN") != nullptr;
@@ -9421,7 +9458,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
                             static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
-                            if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
+                            if (st.idx_fp8) {
+                                strata::kernels::qsa_block_scores_fp8(st.idx_pooled_fp8, st.idx_pooled_scale, st.idx_dead,
+                                                                      m.q_idx + q0 * 512, steps0, nb, m.max_blocks, s,
+                                                                      m.sel_scores, cs, active);
+                            } else if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                                  cs, active))
                                 strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
@@ -9433,9 +9474,29 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
-                        const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
-                                           strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                        m.Qf, m.attn_h, ZV, T, cs);
+                        const bool excl_spill = excl_cold && (p0 + T > st.n_slots * s.page_size);
+                        bool gated = false;
+                        if (excl_spill) {
+                            const int64_t sub = 16;
+                            for (int64_t q0 = 0; q0 < T; q0 += sub) {
+                                const int64_t nb = std::min(sub, T - q0);
+                                strata::kernels::kv_stream_resolve(st.map, pools, st.host, core::qsa_kv_format(st),
+                                                                   m.sel_ids + q0 * m.cap,
+                                                                   m.steps_dev + q0 * strata::kernels::kStepCount,
+                                                                   nb, m.cap, s, cs);
+                                if (old_attn || !strata::kernels::qsa_prompt_attn_batch(
+                                                    m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,
+                                                    m.steps_dev + q0 * strata::kernels::kStepCount, m.cap, s,
+                                                    m.attn + q0 * kQW, nb, cs))
+                                    strata::kernels::qsa_decode_attn_batch(
+                                        m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,
+                                        m.steps_dev + q0 * strata::kernels::kStepCount, m.cap, s, m.attn_scratch,
+                                        m.attn + q0 * kQW, nb, cs);
+                            }
+                        } else {
+                        gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                                strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                             m.Qf, m.attn_h, ZV, T, cs);
                         if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                             m.attn, T, cs)))
                             for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
@@ -9444,6 +9505,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                        m.steps_dev + q0 * strata::kernels::kStepCount, m.cap,
                                                                        s, m.attn_scratch, m.attn + q0 * kQW, nb, cs);
                             }
+                        }
                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);

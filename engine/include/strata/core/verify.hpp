@@ -707,6 +707,13 @@ private:
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
+    int32_t* h_ple_prev_ = nullptr; int32_t* m_ple_prev_ = nullptr; // T * 2 (prev[0..1] per row for zero-copy GPU Engram)
+    int32_t* ple_prev_d_ = nullptr;                                 // T * 2 on device
+    const uint8_t* ple_zc_dev_ = nullptr;                           // device pointer to pinned 10.73 GiB DDR4 Engram table
+    const void* ple_zc_host_ = nullptr;                             // host pointer registered for zero-copy (unregistered in dtor)
+    cudaStream_t ple_prefetch_stream_ = nullptr;
+    cudaEvent_t ple_fork_ev_ = nullptr, ple_ready_ev_ = nullptr;
+    void stage_ple_prev(int T, const int32_t* tokens, const int32_t ple_prev[2]);
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     // STRATA_TAP_FILE (off by default; nothing is allocated or captured without it): the DFlash2 experiment's hook.
     // After each layer in STRATA_TAP_LAYERS (default 5,15,25,35,45) the window copies the layer's completed output

@@ -97,7 +97,7 @@ namespace {
 __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict__ out, long long rows,
                                  int head_dim, int n_rot, const float* __restrict__ cos_tab,
                                  const float* __restrict__ sin_tab, const int* __restrict__ pos,
-                                 const int32_t* __restrict__ mtab) {
+                                 const int32_t* __restrict__ mtab, float theta_scale, RopeKernelArgs rk) {
     const long long r = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     const int half = n_rot / 2;
@@ -105,10 +105,21 @@ __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict_
     float* orow = out + r * head_dim;
 
     for (int d = n_rot; d < head_dim; ++d) orow[d] = xr[d];      // the PARTIAL rotation's untouched tail
+    const bool use_tab = (cos_tab != nullptr && sin_tab != nullptr);
     for (int i = 0; i < half; ++i) {
-        const size_t toff = (size_t) mrope_pos(mtab, pos[r], i) * half;   // the image path's per-pair position
+        const int mp = mrope_pos(mtab, pos[r], i);
+        float c, s;
+        if (use_tab) {
+            const size_t toff = (size_t) mp * half;
+            c = cos_tab[toff + i];
+            s = sin_tab[toff + i];
+        } else {
+            const float theta_extrap = (float) mp * powf(theta_scale, (float) i);
+            rope_scaled_angle(theta_extrap, rk.freq_scale, rk.corr_low, rk.corr_high, rk.ext_factor, rk.attn_factor,
+                              i, c, s);
+        }
         // THE PAIRING AND THE SIGNS COME FROM `rope_neox_pair`, shared with the indexer's pooling kernel.
-        rope_neox_pair(xr[i], xr[half + i], cos_tab[toff + i], sin_tab[toff + i], orow[i], orow[half + i]);
+        rope_neox_pair(xr[i], xr[half + i], c, s, orow[i], orow[half + i]);
     }
 }
 
@@ -123,8 +134,11 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
     }
     const int threads = 128;
     const unsigned grid = (unsigned) ((rows + threads - 1) / threads);
+    const RopeScaling& sc = rope_scaling();
+    const float theta_scale = std::pow((float) sc.freq_base, -2.0f / (float) n_rot);
+    const RopeKernelArgs rk = sc.kernel_args(n_rot);
     rope_neox_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, out, rows, head_dim, n_rot, cos_tab,
-                                                                 sin_tab, pos, mrope_table());
+                                                                 sin_tab, pos, mrope_table(), theta_scale, rk);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "rope_neox_apply launch: %s\n", cudaGetErrorString(e));

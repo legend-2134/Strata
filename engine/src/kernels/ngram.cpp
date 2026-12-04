@@ -17,8 +17,10 @@
 #include <fstream>
 #include <limits>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -291,6 +293,8 @@ struct PleTable::Impl {
     bool pending = false;
     bool locked = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
+    uint8_t* anon_buf = nullptr;   // anonymous MADV_HUGEPAGE buffer for --ple-io ram zero-copy GPU registration
+    uint64_t anon_bytes = 0;
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -490,6 +494,59 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             (void) sink;
         }
 #else
+        // Phase 1 Refinement #2: allocate a 2 MiB Transparent-Hugepage anonymous mapping and read the table via
+        // parallel pread() so we never hold a duplicate OS page-cache copy AND cudaHostRegister(Portable|Mapped)
+        // can pin the table directly for zero-copy PCIe Gen4 x16 GPU gather (no read-only file-mmap pin failure).
+        const uint64_t table_offset = impl_->file->data_start() + t->offset;
+        const size_t align2m = 2ull << 20;
+        const size_t map_len = ((size_t) need + align2m - 1) & ~(align2m - 1);
+        void* abuf = mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        int fd = (abuf != MAP_FAILED) ? ::open(gguf_path.c_str(), O_RDONLY) : -1;
+        if (abuf != MAP_FAILED && fd >= 0) {
+            madvise(abuf, map_len, MADV_HUGEPAGE);
+            constexpr uint64_t kChunk = 32ull << 20;
+            const uint64_t chunks = (need + kChunk - 1) / kChunk;
+            const unsigned threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            std::atomic<uint64_t> next{0};
+            std::atomic<bool> io_ok{true};
+            auto reader_fn = [&] {
+                for (uint64_t c; (c = next.fetch_add(1)) < chunks;) {
+                    const uint64_t off = c * kChunk;
+                    const uint64_t todo = std::min<uint64_t>(kChunk, need - off);
+                    uint64_t done = 0;
+                    while (done < todo) {
+                        const ssize_t r = ::pread(fd, (uint8_t*) abuf + off + done, (size_t) (todo - done),
+                                                  (off_t) (table_offset + off + done));
+                        if (r <= 0) { io_ok.store(false); return; }
+                        done += (uint64_t) r;
+                    }
+                }
+            };
+            std::vector<std::thread> pool;
+            for (unsigned ti = 0; ti < threads; ++ti) pool.emplace_back(reader_fn);
+            for (auto& th : pool) th.join();
+            ::close(fd);
+            if (io_ok.load()) {
+                // Release the file mapping so only the single 10.73 GiB anonymous hugepage copy exists in RAM.
+                delete impl_->file;
+                impl_->file = nullptr;
+                impl_->anon_buf = (uint8_t*) abuf;
+                impl_->anon_bytes = map_len;
+                impl_->data = impl_->anon_buf;
+                impl_->locked = true;
+                impl_->faulted = true;
+                std::fprintf(stderr, "strata: PLE table loaded into %.2f GiB MADV_HUGEPAGE RAM for zero-copy GPU gather\n",
+                             (double) need / 1073741824.0);
+            } else {
+                munmap(abuf, map_len);
+                abuf = MAP_FAILED;
+            }
+        } else {
+            if (fd >= 0) ::close(fd);
+            if (abuf != MAP_FAILED) munmap(abuf, map_len);
+            abuf = MAP_FAILED;
+        }
+        if (abuf == MAP_FAILED) {
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
@@ -539,6 +596,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             else
                 std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
                                      "but may be reclaimed\n", std::strerror(why));
+        }
         }
 #endif
         impl_->faulted = true;
@@ -590,6 +648,13 @@ void PleTable::close() {
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
+#if !defined(_WIN32)
+    if (impl_->anon_buf != nullptr) {
+        munmap(impl_->anon_buf, (size_t) impl_->anon_bytes);
+        impl_->anon_buf = nullptr;
+        impl_->anon_bytes = 0;
+    }
+#endif
     impl_->data = nullptr;
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
@@ -608,6 +673,9 @@ bool PleTable::unlock() {
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }
+PleFormat PleTable::format_id() const { return impl_->fmt->id; }
+uint32_t PleTable::row_bytes() const { return impl_->rb; }
+const uint8_t* PleTable::raw_data() const { return impl_->data; }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }

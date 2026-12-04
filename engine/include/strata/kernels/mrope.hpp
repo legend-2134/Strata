@@ -41,6 +41,9 @@ struct RopeTab {
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling);
 /// Forgets the table `cos_tab` (on every device) - before the memory that holds it is freed (session_release).
 void rope_table_release(const float* cos_tab);
+/// True only when STRATA_ROPE_TABLE=1 explicitly requests the precomputed float64 RoPE cos/sin table.
+/// Default is false: all RoPE kernels compute cos/sin on-the-fly in registers, saving 256 MiB VRAM at 1M ctx.
+bool rope_table_requested();
 /// The registered table when STRATA_ROPE_TABLE=1 and it was built with `scaling`; otherwise none (the default: the
 /// kernels compute the angle exactly as before).
 RopeTab rope_table_for(const RopeScaling& scaling);

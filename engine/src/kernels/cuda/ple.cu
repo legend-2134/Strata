@@ -412,4 +412,102 @@ void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* strea
     ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
 }
 
+namespace {
+
+// Zero-copy GPU Engram hash + Q4_0 gather/dequant kernel (Phase 1 Refinement #2).
+// Grid: dim3(T, PLE_N_HEADS), Block: PLE_HEAD_DIM threads (128 for Qwen4-35B, 160 for Qwen3.8).
+// Each block handles one (token t, n-gram head h), reading one 72B/90B Q4_0 row directly from
+// device-mapped pinned DDR4 via __ldg() (ld.global.nc) over PCIe Gen4 x16.
+__global__ void __launch_bounds__(PLE_HEAD_DIM)
+ple_zc_gather_q4_0_kernel(const uint8_t* __restrict__ d_table, uint64_t n_rows, uint32_t row_bytes,
+                          const int32_t* __restrict__ d_tokens, const int32_t* __restrict__ d_prev2,
+                          PleConsts c, float* __restrict__ d_ple_out) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x;
+    __shared__ uint32_t s_row_idx;
+    __shared__ uint8_t s_raw[PLE_ROW_BYTES_MAX];
+
+    if (d == 0) {
+        int64_t ctx[NGRAM_SIZE];
+        ctx[0] = (int64_t) d_tokens[t];
+        bool cut = false;
+        const int n_prev = NGRAM_SIZE - 1;
+#pragma unroll
+        for (int s = 1; s < NGRAM_SIZE; ++s) {
+            const int32_t pt = cut ? TOKEN_NULL : d_prev2[t * n_prev + (n_prev - s)];
+            cut = cut || pt < 0 || pt == PLE_EOS_TOKEN_ID;
+            ctx[s] = cut ? (int64_t) PLE_EOS_TOKEN_ID : (int64_t) pt;
+        }
+        const int n = 2 + (h / HEADS_PER_NGRAM);   // 2 for bigram heads 0..7, 3 for trigram heads 8..15
+        uint64_t mixed = (uint64_t) ctx[0] * c.mult[0];
+        for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * c.mult[j];
+        s_row_idx = (uint32_t) (mixed % c.vocab[h] + c.offset[h]);
+    }
+    __syncthreads();
+
+    const uint32_t row_idx = s_row_idx;
+    if ((uint64_t) row_idx >= n_rows) {
+        d_ple_out[(size_t) t * NG_N_EMBD + (size_t) h * PLE_HEAD_DIM + d] = 0.0f;
+        return;
+    }
+
+    // Zero-copy PCIe Gen4 x16 read via ld.global.nc (__ldg) into shared memory (72 B for dim=128).
+    const uint8_t* src = d_table + (uint64_t) row_idx * (uint64_t) row_bytes;
+    if ((uint32_t) d < row_bytes) s_raw[d] = __ldg(src + d);
+    __syncthreads();
+
+    // Exact bit-for-bit Q4_0 dequantization matching strata::dequantize_q4_0().
+    const int blk = d >> 5;
+    const int off = d & 31;
+    const uint8_t* bptr = s_raw + blk * 18;
+    const uint16_t dbits = (uint16_t) bptr[0] | ((uint16_t) bptr[1] << 8);
+    const float scale = f32_from_f16(dbits);
+    const uint8_t qbyte = bptr[2 + (off & 15)];
+    const int nib = (off < 16) ? (int) (qbyte & 0x0Fu) : (int) (qbyte >> 4);
+    d_ple_out[(size_t) t * NG_N_EMBD + (size_t) h * PLE_HEAD_DIM + d] = (float) (nib - 8) * scale;
+}
+
+}  // namespace
+
+bool ple_register_zerocopy(const void* host_ptr, uint64_t bytes, const uint8_t** dev_ptr) {
+    if (host_ptr == nullptr || bytes == 0 || dev_ptr == nullptr) return false;
+    *dev_ptr = nullptr;
+    cudaError_t e = cudaHostRegister(const_cast<void*>(host_ptr), (size_t) bytes,
+                                     cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (e != cudaSuccess && e != cudaErrorHostMemoryAlreadyRegistered) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata: PLE zero-copy cudaHostRegister(%.2f GiB) failed: %s\n",
+                     (double) bytes / 1073741824.0, cudaGetErrorString(e));
+        return false;
+    }
+    if (e == cudaErrorHostMemoryAlreadyRegistered) (void) cudaGetLastError();
+    void* dp = nullptr;
+    e = cudaHostGetDevicePointer(&dp, const_cast<void*>(host_ptr), 0);
+    if (e != cudaSuccess || dp == nullptr) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata: PLE zero-copy cudaHostGetDevicePointer failed: %s\n",
+                     cudaGetErrorString(e));
+        return false;
+    }
+    *dev_ptr = static_cast<const uint8_t*>(dp);
+    return true;
+}
+
+void ple_unregister_zerocopy(const void* host_ptr) {
+    if (host_ptr == nullptr) return;
+    (void) cudaHostUnregister(const_cast<void*>(host_ptr));
+    (void) cudaGetLastError();
+}
+
+void ple_zero_copy_gather_q4_0(const uint8_t* d_table, uint64_t n_rows, uint32_t row_bytes,
+                               const int32_t* d_tokens, const int32_t* d_prev2, int T,
+                               const PleConsts& c, float* d_ple_out, void* stream) {
+    if (T <= 0) return;
+    const dim3 grid((unsigned) T, (unsigned) PLE_N_HEADS);
+    ple_zc_gather_q4_0_kernel<<<grid, PLE_HEAD_DIM, 0, (cudaStream_t) stream>>>(
+        d_table, n_rows, row_bytes, d_tokens, d_prev2, c, d_ple_out);
+    ck(cudaGetLastError(), "ple_zero_copy_gather_q4_0");
+}
+
 }  // namespace strata::kernels

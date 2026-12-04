@@ -116,7 +116,7 @@ inline QsaShapes qsa_real_shapes() {
     s.idx_n_head = g.idx_q_heads; s.idx_dim = g.idx_key_dim; s.idx_block = g.idx_block; s.idx_top_k = g.idx_top_k;
     // one page = one indexer block (4 cells): the granule KV streaming keeps resident (kv_stream.hpp). The readers
     // resolve a row per cell anyway, so the page size costs them nothing (measured: identical output and speed).
-    s.page_size = 4;
+    s.page_size = 64;   // Phase 1: 64-token pages (16 x 4-token QSA indexer groups)
     return s;
 }
 
@@ -221,6 +221,8 @@ struct QsaIndexerBuffers {
     float* dead = nullptr;
     float* pooled = nullptr;
     int32_t* block_pos = nullptr;
+    uint8_t* pooled_fp8 = nullptr;      ///< optional FP8 E4M3 pooled keys [max_cells/4+2, 128] (325 MiB @ 1M)
+    uint16_t* pooled_scale = nullptr;   ///< optional FP16 per-block scale [max_cells/4+2]
 };
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and

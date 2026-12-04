@@ -157,7 +157,8 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
                                           float* __restrict__ tail, float* __restrict__ dead,
                                           float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                                           int idx_dim, int r, int n_rot, const float* __restrict__ cos_tab,
-                                          const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab) {
+                                          const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab,
+                                          float theta_scale, RopeKernelArgs rk) {
     extern __shared__ double s_mean[];   // idx_dim doubles
     const int d = threadIdx.x;
     const int pos = (int) __ldg(pos_dev);
@@ -194,7 +195,13 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
         // correction exactly like every other pooled row and like the native kernel's spare (the unrotated
         // dims pass through, as in the rotation of the completed blocks below).  Skipping the rotation here,
         // as this kernel once did, left `dead` and `pooled[0]` the only unscaled keys of a scaled cache.
-        if (d < n_rot) y *= cos_tab[d % (n_rot / 2)];
+        if (d < n_rot) {
+            float c0, s0;
+            if (cos_tab != nullptr) c0 = cos_tab[d % (n_rot / 2)];
+            else rope_scaled_angle(0.0f, rk.freq_scale, rk.corr_low, rk.corr_high, rk.ext_factor, rk.attn_factor,
+                                   d % (n_rot / 2), c0, s0);
+            y *= c0;
+        }
         dead[d] = y;
         pooled[d] = y;
     }
@@ -235,10 +242,20 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     const int half = n_rot / 2;
     if (d < half) {
         float* row = pooled + (size_t) b * idx_dim;
-        const size_t toff = (size_t) mrope_pos(mtab, pos_base + b * r, d) * half;
+        const int mp = mrope_pos(mtab, pos_base + b * r, d);
+        float c, s;
+        if (cos_tab != nullptr && sin_tab != nullptr) {
+            const size_t toff = (size_t) mp * half;
+            c = cos_tab[toff + d];
+            s = sin_tab[toff + d];
+        } else {
+            const float theta_extrap = (float) mp * powf(theta_scale, (float) d);
+            rope_scaled_angle(theta_extrap, rk.freq_scale, rk.corr_low, rk.corr_high, rk.ext_factor, rk.attn_factor,
+                              d, c, s);
+        }
         // THE SAME `rope_neox_pair` THE STANDALONE ROPE KERNEL USES.  A second transcription of the pairing is
         // what this project keeps finding written down wrong.
-        rope_neox_pair(row[d], row[half + d], cos_tab[toff + d], sin_tab[toff + d], row[d], row[half + d]);
+        rope_neox_pair(row[d], row[half + d], c, s, row[d], row[half + d]);
     }
 }
 
@@ -731,9 +748,12 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The
     // arguments here are identical for every token, which is the property a CUDA graph needs: this function can
     // be captured and replayed, and the position arrives through `pos_dev` like every other kernel's data.
+    const RopeScaling& sc = rope_scaling();
+    const float theta_scale = std::pow((float) sc.freq_base, -2.0f / (float) s.n_rot);
+    const RopeKernelArgs rk = sc.kernel_args((int) s.n_rot);
     indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
         raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
-        (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
+        (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table(), theta_scale, rk);
     check_launch("indexer_key_append");
     if (stream == nullptr) check_sync("indexer_key_append");
 }
