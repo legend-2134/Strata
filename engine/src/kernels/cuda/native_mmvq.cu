@@ -3605,7 +3605,9 @@ static bool dense_i8_tc_use_for(int ggml_type, int ncols, int n_out) {
             return n_out >= 512 && ncols >= 5;
         case 14:  // Q6_K: beats mmvq_il at T>=8
             return n_out >= 1024 && ncols >= 8;
-        default:  // Q4_K, Q5_K: catch shexp_gate (n_out=640) at T>=9 (single-pass) and n_out>=1024 at T>=5
+        case 12:  // Q4_K: mmvq_il beats dense_i8_tc for wide n_out>=4096 at T<=8 on sm_86; TC wins for n_out<=2048 at T>=5 and T>=9
+            return (n_out >= 1024 && n_out < 4096 && ncols >= 5) || (n_out >= 512 && ncols >= 9);
+        default:  // Q5_K: catch shexp_gate (n_out=640) at T>=9 (single-pass) and n_out>=1024 at T>=5
             return (n_out >= 1024 && ncols >= 5) || (n_out >= 512 && ncols >= 9);
     }
 }

@@ -2011,7 +2011,7 @@ constexpr int Q8_RPW = 4;                           // down rows per warp
 constexpr int Q8_RG = LR / (WARPS * Q8_RPW);        // 10 row groups (+1: the inject rows)
 // the chunk width: the largest multiple of 128 up to 1024 that divides n_embd (Flash-Next's 2560: 640, as before; q4_lite's 2048: 1024; 3072: 1024;
 // 4096: 1024: at most 16 chunks of the scratch's room), so a stream is a whole number of chunks and no column of D is left out (a fixed 640 left D % 640 columns unread at 2048/3072/4096)
-constexpr int q8_chunk_cols(int n) { int best = 128; for (int k = 128; k <= 1024; k += 128) if (n % k == 0) best = k; return best; }
+constexpr int q8_chunk_cols(int n) { if (n == 2048) return 512; int best = 128; for (int k = 128; k <= 1024; k += 128) if (n % k == 0) best = k; return best; }
 constexpr int Q8_KC = q8_chunk_cols(N), Q8_NKC = D / Q8_KC;      // 16 chunks, 4 per stream in Flash-Next
 static_assert(N % Q8_KC == 0 && D % Q8_KC == 0, "fused_gr Q8_0 read: n_embd must be a multiple of 128 (chunks of the largest such width <= 1024)");
 static_assert(LR % (WARPS * 4) == 0, "fused_gr Q8_0 read: hc_lr must be a multiple of 32");
@@ -3414,9 +3414,10 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm86_kernel(GrMulti m, 
     const uint8_t* w0 = reinterpret_cast<const uint8_t*>(s_w[half * 16 + g]);
     const uint8_t* w1 = reinterpret_cast<const uint8_t*>(s_w[half * 16 + 8 + g]);
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const int b0 = kh * 5;
+    constexpr int NB_QUARTER = NB / 4;
+    const int b0 = kh * NB_QUARTER;
 #pragma unroll
-    for (int bi = 0; bi < 5; ++bi) {
+    for (int bi = 0; bi < NB_QUARTER; ++bi) {
         const int b = b0 + bi;
         const bool a4 = ((b & 1) != 0);
         const uint8_t* blk0 = w0 + b * Q8B;
@@ -3671,9 +3672,10 @@ __global__ void __launch_bounds__(UP32_THREADS, 1) gr_up_q8_sm86_kernel(GrMulti 
     const uint8_t* w0 = sw_c + (size_t) (col16 + g) * NB_UP * Q8B;
     const uint8_t* w1 = sw_c + (size_t) (col16 + 8 + g) * NB_UP * Q8B;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const int b0 = kh * 5;
+    constexpr int NB_HALF = NB_UP / 2;
+    const int b0 = kh * NB_HALF;
 #pragma unroll
-    for (int bi = 0; bi < 5; ++bi) {
+    for (int bi = 0; bi < NB_HALF; ++bi) {
         const int b = b0 + bi;
         const bool a4 = ((b & 1) != 0);
         const uint8_t* blk0 = w0 + b * Q8B;
@@ -3727,6 +3729,347 @@ __global__ void __launch_bounds__(UP32_THREADS, 1) gr_up_q8_sm86_kernel(GrMulti 
     __syncthreads();
 
     // 5. Write `mixed` AND quantize `q8_mixed` right in registers (ZERO __threadfence, ZERO atomicAdd!).
+    if (warp < T) {
+        const float xi = ((g_out[warp][0][lane] + g_out[warp][1][lane]) +
+                          (g_out[warp][2][lane] + g_out[warp][3][lane])) * (1.0f / (float) HC);
+        m.a[warp].mixed[d0 + lane] = xi;
+        if (m.a[0].q8_mixed != nullptr) {
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float d = q8_1_finite(q81_div(amax, 127.0f));
+            const int8_t q = q8_1_quant(xi, d, amax);
+            GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
+#else
+    (void) m; (void) part; (void) ssg;
+#endif
+}
+
+// ---- STRATA_HC_Q4=1: 1-wave Q4_0 INT8 Tensor Core HyperConnection kernels (18 B/32 vals, HALF the bytes of Q8_0!) ----
+constexpr int Q4B = 18;
+__device__ __forceinline__ uint32_t gr_q4_s8(uint32_t q) {
+    return (q & 0x07070707u) | ((~q & 0x08080808u) * 0x1Fu);
+}
+
+template <int T>
+__global__ void __launch_bounds__(THREADS, 3) gr_down_q4_sm86_kernel(GrMulti m, float* __restrict__ part,
+                                                                     float* __restrict__ ssg) {
+#if STRATA_GR_Q8_TC_SM80
+    constexpr int NB = Q8_KC / 32;
+    constexpr int ROW_BYTES = NB * Q4B;          // 288 B for NB=16 (360 B for NB=20)
+    constexpr int ROW_U2 = ROW_BYTES / 8;        // 36 uint2s (45 for NB=20)
+    __shared__ alignas(16) uint2 s_w[32][ROW_U2];
+    __shared__ alignas(16) int8_t xs_q[8][Q8_KC];
+    __shared__ float xs_d[8][NB];
+    __shared__ float red_b[8][NB];
+    __shared__ float p_acc[4][8][32];
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
+    const int r_base = rg * 32;
+
+    const size_t row_stride = (size_t) (D / 32) * Q4B;
+    const uint8_t* base_w = m.a[0].q8_down + (size_t) kc * ROW_BYTES;
+#pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+        const int lr = warp * 4 + rr;
+        const uint2* src2 = reinterpret_cast<const uint2*>(base_w + (size_t) (r_base + lr) * row_stride);
+        for (int u = lane; u < ROW_U2; u += 32) gr_cp_async_8(&s_w[lr][u], src2 + u);
+    }
+
+    const bool do_inj = (rg == 0) && (m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr);
+    const bool inj_bf16 = do_inj && (m.a[0].q8_inject == nullptr);
+    const size_t inj_row_stride = (size_t) (D / 32) * Q8B;
+    float inj_acc[T][HC];
+    if (do_inj) {
+#pragma unroll
+        for (int k = 0; k < T; ++k)
+#pragma unroll
+            for (int ir = 0; ir < HC; ++ir) inj_acc[k][ir] = 0.0f;
+    }
+
+    for (int kb = warp; kb < T * NB; kb += WARPS) {
+        const int k = kb / NB;
+        const int b = kb - k * NB;
+        const FusedGrArgs& a = m.a[k];
+        const int col = kc * Q8_KC + b * 32 + lane;
+        float r = a.R[col];
+        if (a.apply) {
+            const float gw = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
+            r = fmaf(a.bo_prev[col - c * N], gw, r);
+        }
+        if (rg == 0) {
+            const float ss_blk = warp_sum(r * r);
+            if (lane == 0) red_b[k][b] = ss_blk;
+        }
+        const float xv = r * a.w_norm[col];
+        if (do_inj) {
+            if (inj_bf16) {
+#pragma unroll
+                for (int ir = 0; ir < HC; ++ir) {
+                    const uint16_t wh = m.a[0].w_inject[(size_t) ir * D + col];
+                    inj_acc[k][ir] = fmaf(__uint_as_float((uint32_t) wh << 16), xv, inj_acc[k][ir]);
+                }
+            } else {
+#pragma unroll
+                for (int ir = 0; ir < HC; ++ir) {
+                    const uint8_t* blk = m.a[0].q8_inject + (size_t) ir * inj_row_stride + (size_t) kc * (NB * Q8B) + b * Q8B;
+                    const float wv = q8_half(q8_ld16(blk)) * (float) (int8_t) blk[2 + lane];
+                    inj_acc[k][ir] = fmaf(wv, xv, inj_acc[k][ir]);
+                }
+            }
+        }
+        float amax = fabsf(xv);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float dx = amax * (1.0f / 127.0f);
+        const float inv = dx > 0.0f ? (1.0f / dx) : 0.0f;
+        int qv = dx > 0.0f ? __float2int_rn(xv * inv) : 0;
+        qv = max(-127, min(127, qv));
+        xs_q[k][b * 32 + lane] = (int8_t) qv;
+        if (lane == 0) xs_d[k][b] = dx;
+    }
+
+    gr_cp_async_wait();
+    __syncthreads();
+
+    if (rg == 0) {
+        if (t < T) {
+            float s = 0.0f;
+#pragma unroll
+            for (int b = 0; b < NB; ++b) s += red_b[t][b];
+            ssg[t * Q8_NKC + kc] = s;
+        }
+        if (do_inj) {
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+#pragma unroll
+                for (int ir = 0; ir < HC; ++ir) {
+                    const float v = warp_sum(inj_acc[k][ir]);
+                    if (lane == 0) p_acc[warp & 3][k][(warp >> 2) * HC + ir] = v;
+                }
+            }
+            __syncthreads();
+            if (t < T * HC) {
+                const int k = t / HC, ir = t - k * HC;
+                float sum = 0.0f;
+#pragma unroll
+                for (int w = 0; w < WARPS; ++w) sum += p_acc[w & 3][k][(w >> 2) * HC + ir];
+                part[((size_t) k * Q8_NKC + kc) * PR + LR + ir] = sum;
+            }
+            __syncthreads();
+        }
+    }
+
+    const int half = warp & 1;
+    const int kh = warp >> 1;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int t0 = 2 * tig;
+    const int t1 = t0 + 1;
+
+    const uint8_t* w0 = reinterpret_cast<const uint8_t*>(s_w[half * 16 + g]);
+    const uint8_t* w1 = reinterpret_cast<const uint8_t*>(s_w[half * 16 + 8 + g]);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    constexpr int NB_QUARTER = NB / 4;
+    const int b0 = kh * NB_QUARTER;
+#pragma unroll
+    for (int bi = 0; bi < NB_QUARTER; ++bi) {
+        const int b = b0 + bi;
+        const bool a4 = ((b & 1) != 0);
+        const uint8_t* blk0 = w0 + b * Q4B;
+        const uint8_t* blk1 = w1 + b * Q4B;
+        const float dw0 = q8_half(q8_ld16(blk0));
+        const float dw1 = q8_half(q8_ld16(blk1));
+        const uint32_t raw0 = gr_q8_ld32_s(blk0 + 2 + tig * 4, a4);
+        const uint32_t raw1 = gr_q8_ld32_s(blk1 + 2 + tig * 4, a4);
+        const uint32_t a0 = gr_q4_s8(raw0 & 0x0F0F0F0Fu);
+        const uint32_t a2 = gr_q4_s8((raw0 >> 4) & 0x0F0F0F0Fu);
+        const uint32_t a1 = gr_q4_s8(raw1 & 0x0F0F0F0Fu);
+        const uint32_t a3 = gr_q4_s8((raw1 >> 4) & 0x0F0F0F0Fu);
+        const uint32_t bv0 = (g < T) ? *reinterpret_cast<const uint32_t*>(&xs_q[g][b * 32 + tig * 4]) : 0u;
+        const uint32_t bv1 = (g < T) ? *reinterpret_cast<const uint32_t*>(&xs_q[g][b * 32 + 16 + tig * 4]) : 0u;
+        int32_t d[4] = {0, 0, 0, 0};
+        gr_mma_s8_m16n8k32(d, a0, a1, a2, a3, bv0, bv1);
+        if (t0 < T) {
+            const float dx0 = xs_d[t0][b];
+            acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
+            acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
+        }
+        if (t1 < T) {
+            const float dx1 = xs_d[t1][b];
+            acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
+            acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
+        }
+    }
+    if (t0 < T) { p_acc[kh][t0][half * 16 + g] = acc[0]; p_acc[kh][t0][half * 16 + 8 + g] = acc[2]; }
+    if (t1 < T) { p_acc[kh][t1][half * 16 + g] = acc[1]; p_acc[kh][t1][half * 16 + 8 + g] = acc[3]; }
+    __syncthreads();
+
+    if (t < T * 32) {
+        const int tk = t >> 5;
+        const int lr = t & 31;
+        const float sum = (p_acc[0][tk][lr] + p_acc[1][tk][lr]) + (p_acc[2][tk][lr] + p_acc[3][tk][lr]);
+        part[((size_t) tk * Q8_NKC + kc) * PR + r_base + lr] = sum;
+    }
+#else
+    (void) m; (void) part; (void) ssg;
+#endif
+}
+
+template <int T>
+__global__ void __launch_bounds__(UP32_THREADS, 2) gr_up_q4_sm86_kernel(GrMulti m, const float* __restrict__ part,
+                                                                        const float* __restrict__ ssg) {
+#if STRATA_GR_Q8_TC_SM80
+    constexpr int NB_UP = LR / 32;
+    constexpr int STREAM_BYTES = UP32_COLS * NB_UP * Q4B;     // 4,608 B per stream (% 16 == 0)
+    constexpr int STREAM_U4 = STREAM_BYTES / 16;              // 288 uint4s per stream
+    extern __shared__ uint4 smem_dyn[];
+    uint4* s_w_base = smem_dyn;                               // 18,432 B total for LR=256!
+    __shared__ alignas(16) int8_t lo_q[8][LR];
+    __shared__ float lo_d[8][NB_UP];
+    __shared__ float rsS[T][HC];
+    __shared__ float p_dot[HC][8][UP32_COLS];
+    __shared__ float g_out[T][HC][UP32_COLS];
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * UP32_COLS;
+
+    {
+        const int lc = warp & 3;
+        const int lw = warp >> 2;
+        const uint4* src4 = reinterpret_cast<const uint4*>(m.a[0].q8_up + (size_t) (lc * N + d0) * NB_UP * Q4B);
+        uint4* dst4 = s_w_base + lc * STREAM_U4;
+        for (int u = lw * 32 + lane; u < STREAM_U4; u += 128) gr_cp_async_16(dst4 + u, src4 + u);
+    }
+
+    if (t < T * HC) {
+        const int k = t / HC, c = t - k * HC;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
+        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+        rsS[k][c] = r;
+        if (blockIdx.x == 0) m.a[k].rs[c] = r;
+    }
+    __syncthreads();
+
+    for (int kb = warp; kb < T * NB_UP; kb += UP32_WARPS) {
+        const int k = kb / NB_UP;
+        const int b = kb - k * NB_UP;
+        const int r = b * 32 + lane;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+            sum = fmaf(rsS[k][c], p, sum);
+        }
+        const float x = sum / (float) HC;
+        const float xv = x / (1.0f + __expf(-x));
+        float amax = fabsf(xv);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float dx = amax * (1.0f / 127.0f);
+        const float inv = dx > 0.0f ? (1.0f / dx) : 0.0f;
+        int qv = dx > 0.0f ? __float2int_rn(xv * inv) : 0;
+        qv = max(-127, min(127, qv));
+        lo_q[k][r] = (int8_t) qv;
+        if (lane == 0) lo_d[k][b] = dx;
+    }
+    if (blockIdx.x == 0 && (m.a[0].w_inject != nullptr || m.a[0].q8_inject != nullptr) && t < T * HC) {
+        const int k = t / HC, ir = t - k * HC;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + LR + ir];
+            sum = fmaf(rsS[k][c], p, sum);
+        }
+        m.a[k].inject_out[ir] = sum;
+    }
+
+    gr_cp_async_wait();
+    __syncthreads();
+
+    const int tile = warp >> 1;
+    const int kh = warp & 1;
+    const int sc = tile >> 1;
+    const int col16 = (tile & 1) * 16;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int t0 = 2 * tig;
+    const int t1 = t0 + 1;
+
+    const uint8_t* sw_c = reinterpret_cast<const uint8_t*>(s_w_base + sc * STREAM_U4);
+    const uint8_t* w0 = sw_c + (size_t) (col16 + g) * NB_UP * Q4B;
+    const uint8_t* w1 = sw_c + (size_t) (col16 + 8 + g) * NB_UP * Q4B;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    constexpr int NB_HALF = NB_UP / 2;
+    const int b0 = kh * NB_HALF;
+#pragma unroll
+    for (int bi = 0; bi < NB_HALF; ++bi) {
+        const int b = b0 + bi;
+        const bool a4 = ((b & 1) != 0);
+        const uint8_t* blk0 = w0 + b * Q4B;
+        const uint8_t* blk1 = w1 + b * Q4B;
+        const float dw0 = q8_half(q8_ld16(blk0));
+        const float dw1 = q8_half(q8_ld16(blk1));
+        const uint32_t raw0 = gr_q8_ld32_s(blk0 + 2 + tig * 4, a4);
+        const uint32_t raw1 = gr_q8_ld32_s(blk1 + 2 + tig * 4, a4);
+        const uint32_t a0 = gr_q4_s8(raw0 & 0x0F0F0F0Fu);
+        const uint32_t a2 = gr_q4_s8((raw0 >> 4) & 0x0F0F0F0Fu);
+        const uint32_t a1 = gr_q4_s8(raw1 & 0x0F0F0F0Fu);
+        const uint32_t a3 = gr_q4_s8((raw1 >> 4) & 0x0F0F0F0Fu);
+        const uint32_t bv0 = (g < T) ? *reinterpret_cast<const uint32_t*>(&lo_q[g][b * 32 + tig * 4]) : 0u;
+        const uint32_t bv1 = (g < T) ? *reinterpret_cast<const uint32_t*>(&lo_q[g][b * 32 + 16 + tig * 4]) : 0u;
+        int32_t d[4] = {0, 0, 0, 0};
+        gr_mma_s8_m16n8k32(d, a0, a1, a2, a3, bv0, bv1);
+        if (t0 < T) {
+            const float dx0 = lo_d[t0][b];
+            acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
+            acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
+        }
+        if (t1 < T) {
+            const float dx1 = lo_d[t1][b];
+            acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
+            acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
+        }
+    }
+    if (kh == 1) {
+        if (t0 < T) { p_dot[sc][t0][col16 + g] = acc[0]; p_dot[sc][t0][col16 + 8 + g] = acc[2]; }
+        if (t1 < T) { p_dot[sc][t1][col16 + g] = acc[1]; p_dot[sc][t1][col16 + 8 + g] = acc[3]; }
+    }
+    __syncthreads();
+    if (kh == 0) {
+        if (t0 < T) { p_dot[sc][t0][col16 + g] += acc[0]; p_dot[sc][t0][col16 + 8 + g] += acc[2]; }
+        if (t1 < T) { p_dot[sc][t1][col16 + g] += acc[1]; p_dot[sc][t1][col16 + 8 + g] += acc[3]; }
+    }
+    __syncthreads();
+
+    for (int kc_i = warp; kc_i < T * HC; kc_i += UP32_WARPS) {
+        const int tk = kc_i / HC;
+        const int c = kc_i - tk * HC;
+        const int r_idx = c * N + d0 + lane;
+        const FusedGrArgs& a = m.a[tk];
+        float rv = a.R[r_idx];
+        if (a.apply) {
+            const float gw = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
+            rv = fmaf(a.bo_prev[d0 + lane], gw, rv);
+            a.R_out[r_idx] = rv;
+        }
+        g_out[tk][c][lane] = (rv * a.w_norm[r_idx] * rsS[tk][c]) * sigmoidf_(p_dot[c][tk][lane]);
+    }
+    __syncthreads();
+
     if (warp < T) {
         const float xi = ((g_out[warp][0][lane] + g_out[warp][1][lane]) +
                           (g_out[warp][2][lane] + g_out[warp][3][lane])) * (1.0f / (float) HC);
@@ -3810,8 +4153,16 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     // High-wave coalesced INT8 TC path (default on sm_80+ CUDA; STRATA_HC_Q8_TC=0 disables, =1 uses fast down + TC up,
     // =2 uses TC down (336 CTAs, uint2 coalesced) + TC up (320 CTAs, uint4 coalesced)).
     const int tc_mode = hc_q8_tc_mode();
-    if (tc_mode >= 3 && (LR == 320) && (Q8_KC == 640) && (HC == 4)) {
-        constexpr size_t up32_dyn_smem = (size_t) HC * UP32_COLS * (LR / 32) * Q8B;   // 43,520 B
+    if (m.a[0].hc_is_q4 && ((LR == 320 && Q8_KC == 640) || (LR == 256 && Q8_KC == 512)) && (HC == 4)) {
+        constexpr size_t up32_q4_smem = (size_t) HC * UP32_COLS * (LR / 32) * 18;
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+        gr_down_q4_sm86_kernel<T><<<dim3(LR / 32, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+        gr_up_q4_sm86_kernel<T><<<UP32_BLOCKS, UP32_THREADS, up32_q4_smem, st>>>(m, part, ssg);
+        return;
+    }
+    if (tc_mode >= 3 && ((LR == 320 && Q8_KC == 640) || (LR == 256 && Q8_KC == 512)) && (HC == 4)) {
+        constexpr size_t up32_dyn_smem = (size_t) HC * UP32_COLS * (LR / 32) * Q8B;
         static bool up32_attr_set = [] {
             (void) cudaFuncSetAttribute(gr_up_q8_sm86_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         (int) up32_dyn_smem);
@@ -3821,7 +4172,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
         if (tc_mode == 3) {
             gr_down_q8_sm86_kernel<T><<<dim3(LR / 32, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
-        } else if (tc_mode == 5) {
+        } else if (tc_mode >= 5) {
             gr_down_q8_1wave_kernel<T><<<dim3(LR / 64, Q8_NKC), 512, 0, st>>>(m, part, ssg);
         } else {
             gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
@@ -4340,12 +4691,56 @@ __global__ void __launch_bounds__(256) gr_dequant_q8_0_kernel(const uint8_t* __r
     out[b * 32 + lane] = bf16_from_f32(d * (float) (int8_t) p[2 + lane]);
 }
 
+__global__ void gr_dequant_q4_0_kernel(const uint8_t* __restrict__ q4, uint16_t* __restrict__ out, int64_t nb) {
+    const int64_t b = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (b >= nb) return;
+    const int lane = threadIdx.x & 31;
+    const uint8_t* p = q4 + b * 18;
+    const float d = __half2float(__ushort_as_half((unsigned short) (p[0] | (p[1] << 8))));
+    const uint8_t byte = p[2 + (lane & 15)];
+    const int q = (lane < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
+    out[b * 32 + lane] = bf16_from_f32(d * (float) q);
+}
+
+__global__ void gr_quantize_q4_0_kernel(const uint16_t* __restrict__ in, uint8_t* __restrict__ out, int64_t nb) {
+    const int64_t b = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (b >= nb) return;
+    const int lane = threadIdx.x & 31;
+    const float v = __uint_as_float((uint32_t) in[b * 32 + lane] << 16);
+    float amax = fabsf(v), vmax = v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float oa = __shfl_xor_sync(0xffffffffu, amax, o);
+        const float ov = __shfl_xor_sync(0xffffffffu, vmax, o);
+        if (oa > amax) { amax = oa; vmax = ov; }
+    }
+    const float d = vmax * (-0.125f);
+    const float id = d != 0.0f ? (1.0f / d) : 0.0f;
+    int q = __float2int_rd(v * id + 8.5f);
+    q = max(0, min(15, q));
+    const int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
+    uint8_t* p = out + b * 18;
+    if (lane == 0) {
+        const unsigned short hb = __half_as_ushort(__float2half_rn(d));
+        p[0] = (uint8_t) (hb & 0xFFu); p[1] = (uint8_t) (hb >> 8);
+    }
+    if (lane < 16) p[2 + lane] = (uint8_t) (q | (q_hi << 4));
+}
+
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream) {
     gr_dequant_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, bf16, n_blocks);
 }
 
+void fused_gr_dequant_q4_0(const uint8_t* q4, uint16_t* bf16, int64_t n_blocks, void* stream) {
+    gr_dequant_q4_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q4, bf16, n_blocks);
+}
+
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream) {
     gr_quantize_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(bf16, out, n_blocks);
+}
+
+void fused_gr_quantize_q4_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream) {
+    gr_quantize_q4_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(bf16, out, n_blocks);
 }
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {

@@ -1,6 +1,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
+#include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -8,13 +9,77 @@
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <thread>
+#include <vector>
 
 namespace strata::core {
+namespace {
+uint16_t head_f32_to_f16(float x) {
+    uint32_t b = 0;
+    std::memcpy(&b, &x, 4);
+    const uint32_t sign = (b >> 16) & 0x8000u;
+    int32_t exp = (int32_t) ((b >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = b & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t) sign;
+        mant |= 0x800000u;
+        const int shift = 14 - exp;
+        uint32_t r = mant >> shift;
+        if ((mant & ((1u << shift) - 1u)) > (1u << (shift - 1)) ||
+            ((mant & ((1u << shift) - 1u)) == (1u << (shift - 1)) && (r & 1u))) ++r;
+        return (uint16_t) (sign | r);
+    }
+    if (exp >= 31) return (uint16_t) (sign | 0x7c00u);
+    uint32_t r = mant >> 13;
+    const uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) {
+        ++r;
+        if (r == 0x400u) { r = 0; ++exp; if (exp >= 31) return (uint16_t) (sign | 0x7c00u); }
+    }
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | r);
+}
+
+void quantize_q6k_to_q4_0_rows(const uint8_t* src, uint8_t* dst, int64_t n_in, int64_t r0, int64_t r1) {
+    const int64_t n_sb = n_in / 256;
+    const size_t src_row_b = (size_t) n_sb * 210u;
+    const size_t dst_row_b = (size_t) (n_in / 32) * 18u;
+    float f256[256];
+    for (int64_t r = r0; r < r1; ++r) {
+        const uint8_t* sp = src + (size_t) r * src_row_b;
+        uint8_t* dp = dst + (size_t) r * dst_row_b;
+        for (int64_t sb = 0; sb < n_sb; ++sb) {
+            strata::dequantize_q6_K(sp + (size_t) sb * 210u, f256);
+            for (int b = 0; b < 8; ++b) {
+                const float* x = f256 + b * 32;
+                float amax = 0.0f, vmax = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const float av = std::fabs(x[j]);
+                    if (av > amax) { amax = av; vmax = x[j]; }
+                }
+                const float d = vmax / -8.0f;
+                const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                const uint16_t dh = head_f32_to_f16(d);
+                uint8_t* out = dp + ((size_t) sb * 8u + (size_t) b) * 18u;
+                std::memcpy(out, &dh, 2);
+                for (int j = 0; j < 16; ++j) {
+                    int q0 = (int) (x[j] * id + 8.5f);
+                    int q1 = (int) (x[j + 16] * id + 8.5f);
+                    q0 = std::max(0, std::min(15, q0));
+                    q1 = std::max(0, std::min(15, q1));
+                    out[2 + j] = (uint8_t) (q0 | (q1 << 4));
+                }
+            }
+        }
+    }
+}
+}  // namespace
 
 NativeHead::~NativeHead() {
     unload();
@@ -52,11 +117,33 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const uint64_t src_bytes = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
         const uint64_t payload = gguf.file_size() - gguf.data_start();
-        if (tensor->offset > payload || bytes > payload - tensor->offset) {
+        if (tensor->offset > payload || src_bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
             return false;
+        }
+        const bool to_q4 = ((int) tensor->type == 14) &&
+                           (std::getenv("STRATA_HEAD_Q4") != nullptr && std::atoi(std::getenv("STRATA_HEAD_Q4")) != 0);
+        const int load_type = to_q4 ? 2 : (int) tensor->type;
+        const uint64_t bytes = to_q4 ? strata::kernels::native_mmvq_weight_bytes(2, (int) n_in, (int) n_out) : src_bytes;
+        std::vector<uint8_t> q4_buf;
+        const void* upload_src = gguf.tensor_data(*tensor);
+        if (to_q4) {
+            strata::platform::advise_willneed(gguf.tensor_data(*tensor), src_bytes);
+            q4_buf.resize((size_t) bytes);
+            const unsigned nt = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> ths;
+            ths.reserve(nt);
+            for (unsigned ti = 0; ti < nt; ++ti) {
+                const int64_t r0 = n_out * (int64_t) ti / (int64_t) nt;
+                const int64_t r1 = n_out * (int64_t) (ti + 1) / (int64_t) nt;
+                ths.emplace_back(quantize_q6k_to_q4_0_rows, (const uint8_t*) gguf.tensor_data(*tensor), q4_buf.data(), n_in, r0, r1);
+            }
+            for (auto& th : ths) th.join();
+            upload_src = q4_buf.data();
+            std::fprintf(stderr, "strata: STRATA_HEAD_Q4=1: quantized output.weight Q6_K (%.1f MiB) -> Q4_0 (%.1f MiB)\n",
+                         (double) src_bytes / 1048576.0, (double) bytes / 1048576.0);
         }
         void* weights = nullptr;
         void* scratch = nullptr;
@@ -74,7 +161,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             void* hp = nullptr;
             void* dp = nullptr;
             if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
-                std::memcpy(hp, gguf.tensor_data(*tensor), bytes);
+                std::memcpy(hp, upload_src, bytes);
                 host = hp;
                 weights = dp;
                 status = cudaSuccess;
@@ -87,9 +174,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
-        strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
+        if (!to_q4) strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
         if (status == cudaSuccess && host == nullptr)
-            status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+            status = cudaMemcpy(weights, upload_src, bytes, cudaMemcpyHostToDevice);
         if (status != cudaSuccess) {
             if (host) cudaFreeHost(host);
             weights = host ? nullptr : weights;
@@ -105,7 +192,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         bytes_ = bytes;
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
-        type_ = (int) tensor->type;
+        type_ = load_type;
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
