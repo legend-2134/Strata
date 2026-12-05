@@ -32,6 +32,10 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
     return true;
 }
 
+inline bool fp8_idx_state(const QsaState& st) {
+    return st.idx_pooled == nullptr && st.idx_pooled_fp8 != nullptr && st.idx_pooled_scale != nullptr;
+}
+
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
     if (st.kv_hybrid && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8)) {   // a streamed one reads its host copy
@@ -51,17 +55,19 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
+    const bool fp8_idx = fp8_idx_state(st);
     // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V (#293,
-    // STRATA_KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
-    // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
-    // (Q4_0 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
+    // STRATA_KV_ROT=1) is another format too (+16); FP8 Indexer adds +32 so FP8/FP32 snapshots never mix.
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid ? 16 : 0;
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    const int fp8_flag = fp8_idx ? 32 : 0;
+    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8_flag, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
+    const uint64_t pooled_row_bytes = fp8_idx ? ((uint64_t) g.idx_key_dim + sizeof(uint16_t))
+                                              : ((uint64_t) g.idx_key_dim * sizeof(float));
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+        !product(l.pooled, {(uint64_t) pooled, pooled_row_bytes})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -314,6 +320,20 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
     for (size_t i = 0; i < dst.size(); ++i) {
+        if (i == 4 && fp8_idx_state(st)) {
+            dst[4]->resize(sizes[4]);
+            if (sizes[4] > 0) {
+                const size_t fp8_b = (size_t) l.pooled_rows * (size_t) g.idx_key_dim;
+                const size_t sc_b = (size_t) l.pooled_rows * sizeof(uint16_t);
+                if (!dst[4]->visit(0, fp8_b, [&](uint8_t* p, size_t n, size_t at) {
+                        return transfer(p, static_cast<const uint8_t*>(st.idx_pooled_fp8) + at, n, error);
+                    })) return false;
+                if (!dst[4]->visit(fp8_b, sc_b, [&](uint8_t* p, size_t n, size_t at) {
+                        return transfer(p, reinterpret_cast<const uint8_t*>(st.idx_pooled_scale) + (at - fp8_b), n, error);
+                    })) return false;
+            }
+            continue;
+        }
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
@@ -400,8 +420,10 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     for (size_t i = 0; i < src.size(); ++i)
         if (src[i]->size() != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
     const auto dst = pools(st);
-    for (size_t i = 0; i < src.size(); ++i)
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (i == 4 && fp8_idx_state(st)) continue;
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+    }
     return true;
 }
 
@@ -533,15 +555,30 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     std::array<size_t,5> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
-    if (slot != nullptr) {
+    if (slot != nullptr && !fp8_idx_state(st)) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
-    for (size_t i = 0; i < src.size(); ++i)
+    if (slot != nullptr) { slot = nullptr; conversation_park_join(); }
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (i == 4 && fp8_idx_state(st)) {
+            if (sizes[4] > 0) {
+                const size_t fp8_b = (size_t) image.pooled_rows * (size_t) g.idx_key_dim;
+                const size_t sc_b = (size_t) image.pooled_rows * sizeof(uint16_t);
+                if (!src[4]->visit(0, fp8_b, [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer(static_cast<uint8_t*>(st.idx_pooled_fp8) + at, p, n, error);
+                    })) return false;
+                if (!src[4]->visit(fp8_b, sc_b, [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer(reinterpret_cast<uint8_t*>(st.idx_pooled_scale) + (at - fp8_b), p, n, error);
+                    })) return false;
+            }
+            continue;
+        }
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    }
     return refresh_residency(st, g, upto, error);
 }
 
@@ -564,15 +601,31 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
-    if (slot != nullptr) {
+    if (slot != nullptr && !fp8_idx_state(st)) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
-    for (size_t i = 0; i < src.size(); ++i)
+    if (slot != nullptr) { slot = nullptr; conversation_park_join(); }
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (i == 4 && fp8_idx_state(st)) {
+            if (l.pooled_rows > 0) {
+                const size_t cap_fp8 = (size_t) image.pooled_rows * (size_t) g.idx_key_dim;
+                const size_t want_fp8 = (size_t) l.pooled_rows * (size_t) g.idx_key_dim;
+                const size_t want_sc = (size_t) l.pooled_rows * sizeof(uint16_t);
+                if (!src[4]->visit(0, want_fp8, [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer(static_cast<uint8_t*>(st.idx_pooled_fp8) + at, p, n, error);
+                    })) return false;
+                if (!src[4]->visit(cap_fp8, want_sc, [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer(reinterpret_cast<uint8_t*>(st.idx_pooled_scale) + (at - cap_fp8), p, n, error);
+                    })) return false;
+            }
+            continue;
+        }
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    }
     return refresh_residency(st, g, upto, error);
 }
 
@@ -594,9 +647,26 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     s.sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const auto src = pools(st);
     const auto sizes = s.sizes;
+    const bool fp8_idx = fp8_idx_state(st);
+    const void* fp8_ptr = st.idx_pooled_fp8;
+    const void* sc_ptr = st.idx_pooled_scale;
+    const size_t fp8_b = fp8_idx ? (size_t) l.pooled_rows * (size_t) g.idx_key_dim : 0;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    s.read = [src, sizes, fp8_idx, fp8_ptr, sc_ptr, fp8_b, why](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+        if (part == 4 && fp8_idx) {
+            size_t done = 0;
+            if (offset < fp8_b) {
+                const size_t take = std::min(n, fp8_b - offset);
+                if (!transfer(dst, static_cast<const uint8_t*>(fp8_ptr) + offset, take, *why)) return false;
+                done += take;
+            }
+            if (done < n) {
+                const size_t sc_off = (offset + done) - fp8_b;
+                if (!transfer(static_cast<uint8_t*>(dst) + done, static_cast<const uint8_t*>(sc_ptr) + sc_off, n - done, *why)) return false;
+            }
+            return true;
+        }
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
     s.error = [why] { return *why; };
