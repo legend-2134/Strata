@@ -2133,24 +2133,34 @@ template <int NT>
 __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
-                                     uint32_t ring, volatile uint32_t* plan_err) {
+                                     uint32_t ring, volatile uint32_t* plan_err,
+                                     const uint8_t* __restrict__ alive, unsigned long long* __restrict__ prune_stats) {
     constexpr int NW = NT / 32;
     __shared__ int32_t s_ids[NT];
+    __shared__ int32_t s_raw_ids[NT];
     __shared__ int32_t s_excl[NT];
     __shared__ int32_t s_wsum[NW];
     __shared__ int s_bad;
+    __shared__ int s_raw_groups;
     const int tid = threadIdx.x;
-    if (tid == 0) s_bad = 0;
+    if (tid == 0) { s_bad = 0; s_raw_groups = 0; }
     __syncthreads();
 
     int32_t eid = -1;
+    int32_t raw_eid = -1;
     int32_t slot = -1;
+    bool active = (tid < n);
     if (tid < n) {
-        eid = ids[tid];
-        s_ids[tid] = eid;
+        raw_eid = ids[tid];
+        s_raw_ids[tid] = raw_eid;
+    }
+    if (active && alive != nullptr && alive[tid / k] == 0u) active = false;
+    if (active) {
+        eid = raw_eid;
         slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
         if (slot < 0) atomicOr(&s_bad, 1);
     }
+    if (tid < n) s_ids[tid] = active ? eid : -1;
     __syncthreads();
     if (s_bad) {
         if (tid == 0 && skip != nullptr) *skip = 0;
@@ -2161,10 +2171,18 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         return;
     }
 
+    if (prune_stats != nullptr && tid < n && raw_eid >= 0) {
+        bool raw_first = true;
+        for (int j = 0; j < tid; ++j) {
+            if (s_raw_ids[j] == raw_eid) { raw_first = false; break; }
+        }
+        if (raw_first) atomicAdd(&s_raw_groups, 1);
+    }
+
     int first_j = tid;
     int rank_in_group = 0;
     int count_same = 0;
-    if (tid < n) {
+    if (active) {
         for (int j = 0; j < n; ++j) {
             if (s_ids[j] == eid) {
                 if (j < first_j) first_j = j;
@@ -2173,7 +2191,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
             }
         }
     }
-    const bool is_first = (tid < n && first_j == tid && slot >= 0);
+    const bool is_first = (active && first_j == tid && slot >= 0);
     const int my_cnt = is_first ? count_same : 0;
     const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
     const int lane = tid & 31;
@@ -2209,7 +2227,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
-    if (tid < n) {
+    if (active) {
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
@@ -2221,19 +2239,24 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         tok[out_idx] = tid / k;
     }
     if (tid == 0) {
-        int groups;
-        if constexpr (NW == 4) groups = (s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]) & 0xffff;   // (the 128-thread kernel as it was)
+        int tot_pack;
+        if constexpr (NW == 4) tot_pack = s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3];
         else {
-            groups = 0;
+            tot_pack = 0;
 #pragma unroll
-            for (int w = 0; w < NW; ++w) groups += s_wsum[w];
-            groups &= 0xffff;
+            for (int w = 0; w < NW; ++w) tot_pack += s_wsum[w];
         }
-        start[groups] = n;
-        start2[0] = n;
+        const int groups = tot_pack & 0xffff;
+        const int active_n = tot_pack >> 16;
+        start[groups] = active_n;
+        start2[0] = active_n;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = active_n;
         counts[2] = 0;
+        if (prune_stats != nullptr) {
+            atomicAdd(&prune_stats[0], (unsigned long long) groups);
+            atomicAdd(&prune_stats[1], (unsigned long long) s_raw_groups);
+        }
         if (skip != nullptr) {
             __threadfence();
             *skip = ring;
@@ -2495,18 +2518,19 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err,
+                   const uint8_t* alive, unsigned long long* prune_stats) {
     if (n_entries > kResidentPlanNarrow) {   // a 9..16-row window (kResidentPlanMax == 256 only in a wide build)
         if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
             resident_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err);
+                                                              blob, plan, capx, skip, ring, plan_err, alive, prune_stats);
         else {
             std::fprintf(stderr, "resident_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
             std::exit(1);
         }
     } else {
         resident_plan_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err);
+                                                              blob, plan, capx, skip, ring, plan_err, alive, prune_stats);
     }
     check("resident_plan");
 }

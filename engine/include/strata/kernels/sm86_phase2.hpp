@@ -155,4 +155,34 @@ void sm86_experts_set_repacked(bool on, const uint8_t* cache_base = nullptr, siz
 bool sm86_experts_repacked() noexcept;
 bool sm86_ptr_in_repacked_experts(const void* ptr) noexcept;
 
+// =========================================================================
+// 6. Phase 5 Pillar 2: 100% Lossless Layer-23 Causal Subtree Pruning Gate
+// =========================================================================
+struct L23GateWeights {
+    const uint16_t* wp = nullptr;     // [rank, d_in] FP16 (parent h23 -> u)
+    const uint16_t* wc = nullptr;     // [rank, d_in] FP16 (child h23 -> v)
+    const uint16_t* we = nullptr;     // [rank, d_in] FP16 (child emb -> v)
+    const float* bp = nullptr;        // [rank] FP32
+    const float* bc = nullptr;        // [rank] FP32
+    const float* w_out = nullptr;     // [3 * rank] FP32 ([w_u, w_v, w_uv])
+    float b_out = 0.0f;
+    float w_depth = 0.0f;
+    float tau = 0.0f;
+    int d_in = 2048;
+    int rank = 128;
+};
+
+/// Runs right after Layer 23 inside the static tree CUDA Graph (ZERO CPU sync!).
+///   - `l23_h`: [B, d_in] FP32 post-Layer-23 hidden states (may be normalized in-place).
+///   - `emb`:   [B, d_in] FP32 Layer-0 token embeddings (read-only).
+///   - `parent_dev`, `depth_dev`, `n_nodes_dev`: device pointers inside `d_tree_meta_->gdn`.
+///   - `gw`: trained Layer-23 gate weights (or nullptr for simulation mask/depth mode).
+///   - `sim_mask`: bitmask of nodes to keep when `gw == nullptr` (bit 0 always forced 1).
+///   - `max_depth_cap`: if >= 0 and `gw == nullptr`, prunes nodes with `depth[i] > max_depth_cap`.
+///   - `scratch`: device scratch (`B * d_in` for normalized emb + `2 * B * rank` for u/v floats).
+///   - `d_alive`, `m_alive`: 16-byte device & mapped host alive flags (guaranteed `alive[0] = 1` + causal closure).
+void sm86_l23_subtree_gate(float* l23_h, const float* emb, const int32_t* parent_dev, const int32_t* depth_dev,
+                           const int32_t* n_nodes_dev, int B, const L23GateWeights* gw, uint32_t sim_mask,
+                           int max_depth_cap, float* scratch, uint8_t* d_alive, uint8_t* m_alive, void* stream);
+
 }  // namespace strata::kernels

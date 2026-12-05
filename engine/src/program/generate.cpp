@@ -22094,6 +22094,7 @@ int main(int argc, char** argv) {
                                 if (is_eos || hit_hold || n_keep >= room || n_keep >= kMaxTree) break;
                                 int matched_child = -1;
                                 for (int c = cur + 1; c < use_n; ++c) {
+                                    if (!ver.tree_node_alive(c)) continue;
                                     if (tree_par[c] == cur && tree_tok[c] == y) { matched_child = c; break; }
                                 }
                                 if (matched_child < 0) break;
@@ -22111,7 +22112,7 @@ int main(int argc, char** argv) {
                                 }
                                 int children[kMaxTree], nc = 0;
                                 for (int c = cur + 1; c < use_n; ++c)
-                                    if (tree_par[c] == cur) children[nc++] = c;
+                                    if (tree_par[c] == cur && ver.tree_node_alive(c)) children[nc++] = c;
                                 int accepted_c = -1;
                                 for (int ci = 0; ci < nc; ++ci) {
                                     const int c = children[ci];
@@ -24684,9 +24685,10 @@ int main(int argc, char** argv) {
                             const bool is_eos = o.stop_eos &&
                                 std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                             if (is_eos || n_keep >= room || n_keep >= kMaxTree) break;
-                            // Search direct children of `cur` for `y`
+                            // Search direct children of `cur` for `y` (skipping Layer-23 pruned nodes -> exact L39 bonus!)
                             int first_child = -1, matched_child = -1;
                             for (int c = cur + 1; c < use_n; ++c) {
+                                if (!ver.tree_node_alive(c)) continue;
                                 if (tree_par[c] == cur) {
                                     if (first_child < 0) first_child = c;
                                     if (tree_tok[c] == y) { matched_child = c; break; }
@@ -24704,10 +24706,10 @@ int main(int argc, char** argv) {
                                 std::fprintf(stderr, "strata generate: tree copy_logits failed\n");
                                 return 1;
                             }
-                            // Collect direct children of `cur`
+                            // Collect direct alive children of `cur` (Layer-23 pruned nodes excluded -> exact SpecInfer residual!)
                             int children[kMaxTree], nc = 0;
                             for (int c = cur + 1; c < use_n; ++c)
-                                if (tree_par[c] == cur) children[nc++] = c;
+                                if (tree_par[c] == cur && ver.tree_node_alive(c)) children[nc++] = c;
                             int accepted_c = -1;
                             for (int ci = 0; ci < nc; ++ci) {
                                 const int c = children[ci];
@@ -24859,6 +24861,10 @@ int main(int argc, char** argv) {
                     std::printf(" W%d:%lld(%.2fms)", b, (long long) bucket_rounds[b], bucket_ms[b] / (double) bucket_rounds[b]);
             }
             std::printf("\n");
+            {
+                const std::string l23 = ver.l23_prune_report();
+                if (!l23.empty()) std::printf("%-24s %s\n", "layer-23 pruning", l23.c_str());
+            }
             {
                 const std::string pt = ver.profile_by_t_report();
                 if (!pt.empty()) std::printf("GPU stages per window width (ms):\n%s", pt.c_str());

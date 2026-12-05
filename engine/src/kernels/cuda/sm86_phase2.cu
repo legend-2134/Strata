@@ -3643,4 +3643,172 @@ bool sm86_ptr_in_repacked_experts(const void* ptr) noexcept {
     return p >= b && (p - b) < n;
 }
 
+// =========================================================================
+// 6. Phase 5 Pillar 2: 100% Lossless Layer-23 Causal Subtree Pruning Gate
+// =========================================================================
+namespace {
+
+__global__ void __launch_bounds__(256)
+l23_rmsnorm_pair_kernel(float* __restrict__ l23_h, const float* __restrict__ emb,
+                        float* __restrict__ emb_norm, int d_in) {
+    __shared__ float sWarp[8];
+    const int bid = (int) blockIdx.x;
+    const bool is_emb = (bid >= (int) gridDim.x / 2);
+    const int tok = is_emb ? (bid - (int) gridDim.x / 2) : bid;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const float* src = is_emb ? (emb + (size_t) tok * d_in) : (l23_h + (size_t) tok * d_in);
+    float* dst = is_emb ? (emb_norm + (size_t) tok * d_in) : (l23_h + (size_t) tok * d_in);
+
+    float ss = 0.0f;
+    for (int i = t * 4; i < d_in; i += 256 * 4) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(src + i));
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    const float ws = p2_warp_sum(ss);
+    if (lane == 0) sWarp[warp] = ws;
+    __syncthreads();
+    if (t == 0) {
+        float tot = sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3] + sWarp[4] + sWarp[5] + sWarp[6] + sWarp[7];
+        sWarp[0] = rsqrtf(tot / (float) d_in + 1e-6f);
+    }
+    __syncthreads();
+    const float rs = sWarp[0];
+    for (int i = t * 4; i < d_in; i += 256 * 4) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(src + i));
+        *reinterpret_cast<float4*>(dst + i) = make_float4(v.x * rs, v.y * rs, v.z * rs, v.w * rs);
+    }
+}
+
+// Streams W_p, W_c, W_e ([rank, d_in] FP16) against normalized h23 & emb for all B tokens -> u[B, rank], v[B, rank].
+__global__ void __launch_bounds__(128)
+l23_gate_proj_kernel(const float* __restrict__ h_norm, const float* __restrict__ e_norm,
+                     const uint16_t* __restrict__ wp, const uint16_t* __restrict__ wc,
+                     const uint16_t* __restrict__ we, const float* __restrict__ bp,
+                     const float* __restrict__ bc, float* __restrict__ u_out, float* __restrict__ v_out,
+                     int B, int d_in, int rank) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int r = (int) blockIdx.x * 4 + warp;
+    if (r >= rank) return;
+    const uint16_t* rp = wp + (size_t) r * d_in;
+    const uint16_t* rc = wc + (size_t) r * d_in;
+    const uint16_t* re = we + (size_t) r * d_in;
+
+    float up[16], vc[16];
+#pragma unroll
+    for (int b = 0; b < 16; ++b) { up[b] = 0.0f; vc[b] = 0.0f; }
+
+    for (int k = lane * 8; k < d_in; k += 32 * 8) {
+        const uint4 qp = __ldg(reinterpret_cast<const uint4*>(rp + k));
+        const uint4 qc = __ldg(reinterpret_cast<const uint4*>(rc + k));
+        const uint4 qe = __ldg(reinterpret_cast<const uint4*>(re + k));
+        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&qp.x));
+        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&qp.y));
+        const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&qp.z));
+        const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&qp.w));
+        const float2 c0 = __half22float2(*reinterpret_cast<const __half2*>(&qc.x));
+        const float2 c1 = __half22float2(*reinterpret_cast<const __half2*>(&qc.y));
+        const float2 c2 = __half22float2(*reinterpret_cast<const __half2*>(&qc.z));
+        const float2 c3 = __half22float2(*reinterpret_cast<const __half2*>(&qc.w));
+        const float2 e0 = __half22float2(*reinterpret_cast<const __half2*>(&qe.x));
+        const float2 e1 = __half22float2(*reinterpret_cast<const __half2*>(&qe.y));
+        const float2 e2 = __half22float2(*reinterpret_cast<const __half2*>(&qe.z));
+        const float2 e3 = __half22float2(*reinterpret_cast<const __half2*>(&qe.w));
+        for (int b = 0; b < B; ++b) {
+            const float4 ha = __ldg(reinterpret_cast<const float4*>(h_norm + (size_t) b * d_in + k));
+            const float4 hb = __ldg(reinterpret_cast<const float4*>(h_norm + (size_t) b * d_in + k + 4));
+            const float4 ea = __ldg(reinterpret_cast<const float4*>(e_norm + (size_t) b * d_in + k));
+            const float4 eb = __ldg(reinterpret_cast<const float4*>(e_norm + (size_t) b * d_in + k + 4));
+            up[b] += p0.x * ha.x + p0.y * ha.y + p1.x * ha.z + p1.y * ha.w
+                   + p2.x * hb.x + p2.y * hb.y + p3.x * hb.z + p3.y * hb.w;
+            vc[b] += c0.x * ha.x + c0.y * ha.y + c1.x * ha.z + c1.y * ha.w
+                   + c2.x * hb.x + c2.y * hb.y + c3.x * hb.z + c3.y * hb.w
+                   + e0.x * ea.x + e0.y * ea.y + e1.x * ea.z + e1.y * ea.w
+                   + e2.x * eb.x + e2.y * eb.y + e3.x * eb.z + e3.y * eb.w;
+        }
+    }
+    const float b_p = bp ? __ldg(bp + r) : 0.0f;
+    const float b_c = bc ? __ldg(bc + r) : 0.0f;
+    for (int b = 0; b < B; ++b) {
+        const float su = p2_warp_sum(up[b]);
+        const float sv = p2_warp_sum(vc[b]);
+        if (lane == 0) {
+            u_out[(size_t) b * rank + r] = p2_silu(su + b_p);
+            v_out[(size_t) b * rank + r] = p2_silu(sv + b_c);
+        }
+    }
+}
+
+// 1-warp (32-thread) Mid-Verify Causal Subtree Gate (< 1.5 us):
+//   Enforces alive[0] = 1, topological causal propagation (!alive[parent[i]] => !alive[i]),
+//   and writes both device d_alive[16] and mapped host m_alive[16] with ZERO CPU sync!
+__global__ void __launch_bounds__(32)
+l23_gate_decide_kernel(const float* __restrict__ u_in, const float* __restrict__ v_in,
+                       const float* __restrict__ w_out, float b_out, float w_depth, float tau, int rank,
+                       const int32_t* __restrict__ parent_dev, const int32_t* __restrict__ depth_dev,
+                       const int32_t* __restrict__ n_nodes_dev, uint32_t sim_mask, int max_depth_cap,
+                       uint8_t* __restrict__ d_alive, uint8_t* __restrict__ m_alive) {
+    const int lane = threadIdx.x;
+    const int n_nodes = min(16, max(1, __ldg(n_nodes_dev)));
+    uint8_t alive_local[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) alive_local[i] = 0u;
+    alive_local[0] = 1u;
+
+    for (int i = 1; i < n_nodes; ++i) {
+        const int p = __ldg(parent_dev + i);
+        const int d = __ldg(depth_dev + i);
+        uint8_t keep = 0u;
+        if (p >= 0 && p < i && alive_local[p] != 0u) {
+            if (w_out != nullptr && u_in != nullptr && v_in != nullptr) {
+                float acc = 0.0f;
+                for (int r = lane; r < rank; r += 32) {
+                    const float uv = __ldg(u_in + (size_t) p * rank + r);
+                    const float vv = __ldg(v_in + (size_t) i * rank + r);
+                    acc += __ldg(w_out + r) * uv
+                         + __ldg(w_out + rank + r) * vv
+                         + __ldg(w_out + 2 * rank + r) * (uv * vv);
+                }
+                const float logit = p2_warp_sum(acc) + b_out + w_depth * (float) d;
+                keep = (logit >= tau) ? 1u : 0u;
+            } else {
+                const bool mask_ok = ((sim_mask >> i) & 1u) != 0u;
+                const bool depth_ok = (max_depth_cap < 0) || (d <= max_depth_cap);
+                keep = (mask_ok && depth_ok) ? 1u : 0u;
+            }
+        }
+        alive_local[i] = keep;
+    }
+
+    if (lane < 16) {
+        d_alive[lane] = alive_local[lane];
+        if (m_alive != nullptr) m_alive[lane] = alive_local[lane];
+    }
+}
+
+}  // namespace
+
+void sm86_l23_subtree_gate(float* l23_h, const float* emb, const int32_t* parent_dev, const int32_t* depth_dev,
+                           const int32_t* n_nodes_dev, int B, const L23GateWeights* gw, uint32_t sim_mask,
+                           int max_depth_cap, float* scratch, uint8_t* d_alive, uint8_t* m_alive, void* stream) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (gw != nullptr && gw->wp != nullptr && gw->wc != nullptr && gw->we != nullptr && gw->w_out != nullptr) {
+        const int d_in = gw->d_in;
+        const int rank = gw->rank;
+        float* emb_norm = scratch;
+        float* u_buf = scratch + (size_t) B * (size_t) d_in;
+        float* v_buf = u_buf + (size_t) B * (size_t) rank;
+        l23_rmsnorm_pair_kernel<<<(unsigned) (2 * B), 256, 0, cs>>>(l23_h, emb, emb_norm, d_in);
+        l23_gate_proj_kernel<<<(unsigned) ((rank + 3) / 4), 128, 0, cs>>>(
+            l23_h, emb_norm, gw->wp, gw->wc, gw->we, gw->bp, gw->bc, u_buf, v_buf, B, d_in, rank);
+        l23_gate_decide_kernel<<<1, 32, 0, cs>>>(
+            u_buf, v_buf, gw->w_out, gw->b_out, gw->w_depth, gw->tau, rank,
+            parent_dev, depth_dev, n_nodes_dev, 0xFFFFu, -1, d_alive, m_alive);
+    } else {
+        l23_gate_decide_kernel<<<1, 32, 0, cs>>>(
+            nullptr, nullptr, nullptr, 0.0f, 0.0f, 0.0f, 0,
+            parent_dev, depth_dev, n_nodes_dev, sim_mask, max_depth_cap, d_alive, m_alive);
+    }
+    check_p2("sm86_l23_subtree_gate");
+}
+
 }  // namespace strata::kernels

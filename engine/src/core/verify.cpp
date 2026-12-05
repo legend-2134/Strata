@@ -792,6 +792,12 @@ Verifier::~Verifier() {
     if (d_tree_commit_) cudaFree(d_tree_commit_);
     if (h_tree_meta_) cudaFreeHost(h_tree_meta_);
     if (h_tree_commit_) cudaFreeHost(h_tree_commit_);
+    if (d_l23_gate_blob_) cudaFree(d_l23_gate_blob_);
+    if (d_l23_h_) cudaFree(d_l23_h_);
+    if (d_l23_scratch_) cudaFree(d_l23_scratch_);
+    if (d_tree_alive_) cudaFree(d_tree_alive_);
+    if (h_tree_alive_) cudaFreeHost(h_tree_alive_);
+    if (d_l23_stats_) cudaFree(d_l23_stats_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
@@ -2933,9 +2939,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     native_moe_combine_enabled() && n >= 1 && n <= 8 &&
                                     native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
         if (ar_on()) {
+            const bool prune_layer = (tree_rec_ && n > 1 && l23_prune_on_ && l >= 24);
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_,
+                          prune_layer ? d_tree_alive_ : nullptr,
+                          prune_layer ? d_l23_stats_ : nullptr);
         } else {
             if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -3330,6 +3339,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 hc_mean_streams(tap_scratch_, tap_dev_ + ((size_t) t * nt + (size_t) tap_slot_[(size_t) l]) * N, N, (int) HC, cs);
             }
 #endif
+        }
+        if (l == 23 && tree_rec_ && n > 1 && l23_prune_on_ && d_tree_alive_ != nullptr) {
+#if defined(STRATA_HAVE_DFLASH2)
+            if (l23_gate_loaded_ && d_l23_h_ != nullptr) {
+                strata::kernels::df2_tap_gr(Rt(tb), HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC,
+                                            d_l23_h_, N, n, N, (int) HC, cs);
+            }
+#endif
+            strata::kernels::sm86_l23_subtree_gate(
+                d_l23_h_, emb_ + (size_t) tb * N,
+                d_tree_meta_->gdn.parent, d_tree_meta_->gdn.depth, &d_tree_meta_->gdn.n_nodes,
+                n, l23_gate_loaded_ ? &l23_gate_w_ : nullptr, l23_sim_mask_, l23_depth_cap_,
+                d_l23_scratch_, d_tree_alive_, m_tree_alive_, cs);
         }
         if (l == g.n_layers - 1) {
             if (!fuse_head_gr) {
@@ -6726,6 +6748,79 @@ bool Verifier::ensure_tree_buffers(std::string& err) {
     }
     *h_tree_meta_ = TreeMetaPack{};
     *h_tree_commit_ = TreeCommitMeta{};
+    // Phase 5 Pillar 2: optional Layer-23 causal subtree pruning (STRATA_L23_PRUNE=mask:0x.. | depth:K | <path/to/l23_gate.bin>)
+    if (const char* env_p = std::getenv("STRATA_L23_PRUNE"); env_p != nullptr && env_p[0] != '\0' &&
+        std::strcmp(env_p, "0") != 0 && std::strcmp(env_p, "off") != 0) {
+        if (cudaMalloc(&d_tree_alive_, 64) != cudaSuccess ||
+            !mapped(64, (void**) &h_tree_alive_, (void**) &m_tree_alive_) ||
+            cudaMalloc(&d_l23_stats_, 2 * sizeof(unsigned long long)) != cudaSuccess ||
+            cudaMemset(d_l23_stats_, 0, 2 * sizeof(unsigned long long)) != cudaSuccess) {
+            err = "verify tree: failed to allocate Layer-23 prune buffers";
+            return false;
+        }
+        std::memset(h_tree_alive_, 1, 64);
+        if (std::strncmp(env_p, "mask:", 5) == 0) {
+            l23_sim_mask_ = (uint32_t) std::strtoul(env_p + 5, nullptr, 0) | 1u;
+            l23_depth_cap_ = -1;
+            l23_prune_on_ = true;
+            std::fprintf(stderr, "strata verify: Layer-23 causal subtree pruning ON (mask=0x%x, 100%% lossless)\n", l23_sim_mask_);
+        } else if (std::strncmp(env_p, "depth:", 6) == 0) {
+            l23_sim_mask_ = 0xFFFFu;
+            l23_depth_cap_ = std::atoi(env_p + 6);
+            l23_prune_on_ = true;
+            std::fprintf(stderr, "strata verify: Layer-23 causal subtree pruning ON (depth<=%d, 100%% lossless)\n", l23_depth_cap_);
+        } else {
+            // Load binary L23GateWeights file ("L23G")
+            std::FILE* fp = std::fopen(env_p, "rb");
+            if (!fp) {
+                err = std::string("verify tree: failed to open STRATA_L23_PRUNE gate file: ") + env_p;
+                return false;
+            }
+            struct L23Hdr { uint32_t magic, ver, d_in, rank; float b_out, w_depth, default_tau; uint32_t res; } hdr{};
+            if (std::fread(&hdr, sizeof(hdr), 1, fp) != 1 || hdr.magic != 0x4C323347u || hdr.ver != 1u ||
+                hdr.d_in != (uint32_t) g.n_embd || hdr.rank == 0 || hdr.rank > 256) {
+                std::fclose(fp);
+                err = std::string("verify tree: invalid Layer-23 gate header in ") + env_p;
+                return false;
+            }
+            const size_t mat_bytes = (size_t) hdr.rank * (size_t) hdr.d_in * sizeof(uint16_t);
+            const size_t vec_bytes = (size_t) hdr.rank * sizeof(float);
+            const size_t total_bytes = 3 * mat_bytes + 5 * vec_bytes;
+            std::vector<uint8_t> blob(total_bytes);
+            if (std::fread(blob.data(), 1, total_bytes, fp) != total_bytes) {
+                std::fclose(fp);
+                err = std::string("verify tree: truncated Layer-23 gate file ") + env_p;
+                return false;
+            }
+            std::fclose(fp);
+            const size_t l23_h_bytes = (size_t) kTreeMaxNodes * (size_t) g.n_embd * sizeof(float);
+            const size_t l23_scr_bytes = (size_t) kTreeMaxNodes * ((size_t) g.n_embd + 2u * (size_t) hdr.rank) * sizeof(float);
+            if (cudaMalloc(&d_l23_gate_blob_, total_bytes) != cudaSuccess ||
+                cudaMemcpy(d_l23_gate_blob_, blob.data(), total_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMalloc(&d_l23_h_, l23_h_bytes) != cudaSuccess ||
+                cudaMalloc(&d_l23_scratch_, l23_scr_bytes) != cudaSuccess) {
+                err = "verify tree: failed to upload Layer-23 gate weights";
+                return false;
+            }
+            l23_gate_w_.wp = reinterpret_cast<const uint16_t*>(d_l23_gate_blob_);
+            l23_gate_w_.wc = reinterpret_cast<const uint16_t*>(d_l23_gate_blob_ + mat_bytes);
+            l23_gate_w_.we = reinterpret_cast<const uint16_t*>(d_l23_gate_blob_ + 2 * mat_bytes);
+            l23_gate_w_.bp = reinterpret_cast<const float*>(d_l23_gate_blob_ + 3 * mat_bytes);
+            l23_gate_w_.bc = reinterpret_cast<const float*>(d_l23_gate_blob_ + 3 * mat_bytes + vec_bytes);
+            l23_gate_w_.w_out = reinterpret_cast<const float*>(d_l23_gate_blob_ + 3 * mat_bytes + 2 * vec_bytes);
+            l23_gate_w_.b_out = hdr.b_out;
+            l23_gate_w_.w_depth = hdr.w_depth;
+            l23_gate_w_.tau = hdr.default_tau;
+            if (const char* tau_env = std::getenv("STRATA_L23_TAU"); tau_env != nullptr && tau_env[0] != '\0')
+                l23_gate_w_.tau = std::strtof(tau_env, nullptr);
+            l23_gate_w_.d_in = (int) hdr.d_in;
+            l23_gate_w_.rank = (int) hdr.rank;
+            l23_gate_loaded_ = true;
+            l23_prune_on_ = true;
+            std::fprintf(stderr, "strata verify: Layer-23 causal subtree pruning ON (learned rank-%u gate %.2f MiB, tau=%.3f, 100%% lossless)\n",
+                         hdr.rank, (double) total_bytes / 1048576.0, l23_gate_w_.tau);
+        }
+    }
     std::fprintf(stderr, "strata verify: tree speculation buffers ready (GDN FP32 arena %.1f MiB, PLE %.2f MiB, QSA Q4 %.2f MiB)\n",
                  (double) gdn_bytes / 1048576.0, (double) ple_bytes / 1048576.0, (double) (2 * kv_bytes) / 1048576.0);
     return true;
@@ -7051,6 +7146,25 @@ bool Verifier::gather_tree_taps(float* landing, int landing_device, const int32_
         }
     }
     return true;
+}
+
+bool Verifier::tree_node_alive(int idx) const noexcept {
+    if (!l23_prune_on_ || idx == 0) return true;
+    if (idx < 0 || idx >= strata::kernels::kTreeMaxNodes || h_tree_alive_ == nullptr) return false;
+    return h_tree_alive_[idx] != 0u;
+}
+
+std::string Verifier::l23_prune_report() const {
+    if (!l23_prune_on_ || d_l23_stats_ == nullptr) return {};
+    const OnDevice on_device(device_);
+    unsigned long long st[2] = {0, 0};
+    if (cudaMemcpy(st, d_l23_stats_, sizeof(st), cudaMemcpyDeviceToHost) != cudaSuccess) return {};
+    if (st[1] == 0) return {};
+    const double red = 100.0 * (1.0 - (double) st[0] / (double) st[1]);
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "L24..39 unique experts kept=%llu / %llu (%.1f%% MoE read reduction)",
+                  st[0], st[1], red);
+    return std::string(buf);
 }
 
 }  // namespace strata::core

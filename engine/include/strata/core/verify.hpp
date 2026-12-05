@@ -28,6 +28,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/sm86_phase2.hpp"
 #include "strata/kernels/tree_spec.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -244,6 +245,10 @@ public:
                           cudaStream_t wait_stream, std::string& err);
     /// Pre-capture static tree buckets up to max_bucket (default 16; auto-EMA uses 8 -> {W4, W8}) + tree commit graph.
     bool prepare_tree(std::string& err, int max_bucket = 16);
+    /// Phase 5 Pillar 2: returns whether tree node `idx` survived Layer-23 causal subtree pruning (node 0 is always alive).
+    bool tree_node_alive(int idx) const noexcept;
+    /// Phase 5 Pillar 2: returns formatted Layer 24..39 MoE expert-read reduction telemetry (empty if pruning inactive).
+    std::string l23_prune_report() const;
 
     /// Is the last window's state change still undone (only `commit` / `pl_commit_async` advances it)?  False for a one-token
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
@@ -681,6 +686,19 @@ private:
     strata::kernels::TreeCommitMeta* d_tree_commit_ = nullptr;
     cudaGraphExec_t tree_exec_[strata::kernels::kTreeMaxNodes + 1] = {};
     cudaGraphExec_t tree_commit_exec_ = nullptr;
+    // Phase 5 Pillar 2: 100% lossless Layer-23 causal subtree pruning (static CUDA Graph safe, zero CPU sync)
+    bool l23_prune_on_ = false;
+    bool l23_gate_loaded_ = false;
+    uint32_t l23_sim_mask_ = 0xFFFFu;
+    int l23_depth_cap_ = -1;
+    strata::kernels::L23GateWeights l23_gate_w_{};
+    uint8_t* d_l23_gate_blob_ = nullptr;
+    float* d_l23_h_ = nullptr;
+    float* d_l23_scratch_ = nullptr;
+    uint8_t* d_tree_alive_ = nullptr;
+    uint8_t* h_tree_alive_ = nullptr;
+    uint8_t* m_tree_alive_ = nullptr;
+    unsigned long long* d_l23_stats_ = nullptr;
     bool ensure_tree_buffers(std::string& err);
     bool capture_tree(int B, std::string& err);
     bool capture_tree_commit(std::string& err);

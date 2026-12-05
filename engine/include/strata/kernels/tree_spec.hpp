@@ -34,6 +34,8 @@ struct TreeGdnMeta {
     int32_t lvl_node[kTreeMaxLevels][kTreeMaxNodes] = {};
     int32_t lvl_parent[kTreeMaxLevels][kTreeMaxNodes] = {};
     int32_t has_child[kTreeMaxNodes] = {};
+    int32_t parent[kTreeMaxNodes] = {};
+    int32_t depth[kTreeMaxNodes] = {};
     int32_t n_levels = 0;
     int32_t n_nodes = 0;
 };
@@ -81,6 +83,8 @@ inline void build_tree_meta(const int32_t* parent, int n_nodes, int32_t* depth_o
     int32_t max_d = 0;
     for (int i = 0; i < n_nodes; ++i) {
         depth[i] = (i == 0 || parent[i] < 0) ? 0 : depth[parent[i]] + 1;
+        gdn.parent[i] = (i == 0) ? -1 : parent[i];
+        gdn.depth[i] = depth[i];
         if (depth_out) depth_out[i] = depth[i];
         if (depth[i] > max_d) max_d = depth[i];
         if (i > 0 && parent[i] >= 0 && parent[i] < n_nodes) gdn.has_child[parent[i]] = 1;
