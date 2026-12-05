@@ -107,6 +107,25 @@ void fill_random_q6k(std::vector<uint8_t>& buf, int64_t n_blocks, std::mt19937& 
     }
 }
 
+// Exact CPU Q8_1 dequantized activation vector (matches GPU p5_q8_quant_128_warp / p5_q8_quant_256_warp_d bit-for-bit!)
+std::vector<float> quant_dequant_q8_1_cpu(const std::vector<float>& X, int M, int K) {
+    std::vector<float> Q((size_t) M * K, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int sb = 0; sb < K; sb += 32) {
+            const float* src = X.data() + (size_t) m * K + sb;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(src[i]));
+            const float d = amax * (1.0f / 127.0f);
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                const int q = std::max(-127, std::min(127, (int) std::nearbyint(src[i] * inv_d)));
+                Q[(size_t) m * K + sb + i] = (float) q * d;
+            }
+        }
+    }
+    return Q;
+}
+
 // Exact CPU FP32 matmul reference: Y[M, R] = X[M, K] * W_f32[R, K]^T
 std::vector<float> ref_gemm(const std::vector<float>& X, const std::vector<float>& W, int M, int R, int K) {
     std::vector<float> Y((size_t) M * R, 0.0f);
@@ -195,10 +214,12 @@ int main() {
                (double) h_raw.size() / 1e3 / bench_us([&] { sm86_iq3s_soa_dequant_f16(d_soa, R, K, d_wf16, nullptr); }),
                bench_us([&] { sm86_iq3s_soa_dequant_f16(d_soa, R, K, d_wf16, nullptr); }));
 
+        std::vector<float> h_x_m8((size_t) 8 * K);
+        for (auto& v : h_x_m8) v = nd(rng);
+        std::vector<float> y_m1_save;
         for (int M : {1, 8}) {
-            std::vector<float> h_x((size_t) M * K);
-            for (auto& v : h_x) v = nd(rng);
-            auto y_ref = ref_gemm(h_x, h_wf32, M, R, K);
+            std::vector<float> h_x(h_x_m8.begin(), h_x_m8.begin() + (size_t) M * K);
+            auto y_ref = ref_gemm(quant_dequant_q8_1_cpu(h_x, M, K), h_wf32, M, R, K);
             ck(cudaMalloc(&d_x, h_x.size() * 4), "m");
             ck(cudaMalloc(&d_y, y_ref.size() * 4), "m");
             ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice), "h2d");
@@ -210,6 +231,12 @@ int main() {
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "IQ3_S SoA Dense GEMV (2048x2048, M=%d)", M);
             report(lbl, compare_f32(y_ref, y_gpu), 1e-3, 0.999999, (double) h_raw.size() / (us * 1e3), us);
+            if (M == 1) {
+                y_m1_save = y_gpu;
+            } else {
+                std::vector<float> y_m8_row0(y_gpu.begin(), y_gpu.begin() + R);
+                report("IQ3_S SoA Dense M=1 vs M=8 Drift", compare_f32(y_m1_save, y_m8_row0), 0.0, 1.0, 0.0, 0.0);
+            }
             cudaFree(d_x); cudaFree(d_y);
         }
         cudaFree(d_raw); cudaFree(d_soa); cudaFree(d_wf32); cudaFree(d_wf16);
@@ -257,9 +284,12 @@ int main() {
             sm86_repack_iq3s_soa(d_raw_tmp, d_blobs + (size_t) e * blob_sz + 2 * gu_sz, K, FF, nullptr);
         }
 
+        std::vector<float> h_x_moe8((size_t) 8 * K);
+        for (auto& v : h_x_moe8) v = __half2float(__float2half_rn(nd(rng)));
+        std::vector<float> moe_t1_save;
         for (int T : {1, 4, 8}) {
-            std::vector<float> h_x((size_t) T * K);
-            for (auto& v : h_x) v = __half2float(__float2half_rn(nd(rng)));
+            std::vector<float> h_x(h_x_moe8.begin(), h_x_moe8.begin() + (size_t) T * K);
+            auto h_xq = quant_dequant_q8_1_cpu(h_x, T, K);
             std::vector<int32_t> h_start(E + 1), h_tok(E * T), h_dst(E * T);
             for (int e = 0; e < E; ++e) {
                 h_start[e] = e * T;
@@ -268,14 +298,15 @@ int main() {
             h_start[E] = E * T;
             int32_t h_ng = E;
 
-            // Exact FP32 reference
+            // Exact Q8_1 reference
             std::vector<float> h_ref_out((size_t) E * T * K, 0.0f);
             for (int e = 0; e < E; ++e) {
-                auto g_v = ref_gemm(h_x, wg_ref[e], T, FF, K);
-                auto u_v = ref_gemm(h_x, wu_ref[e], T, FF, K);
+                auto g_v = ref_gemm(h_xq, wg_ref[e], T, FF, K);
+                auto u_v = ref_gemm(h_xq, wu_ref[e], T, FF, K);
                 std::vector<float> mid((size_t) T * FF);
                 for (size_t i = 0; i < mid.size(); ++i) mid[i] = (g_v[i] / (1.0f + std::exp(-g_v[i]))) * u_v[i];
-                auto d_v = ref_gemm(mid, wd_ref[e], T, K, FF);
+                auto mid_q = quant_dequant_q8_1_cpu(mid, T, FF);
+                auto d_v = ref_gemm(mid_q, wd_ref[e], T, K, FF);
                 std::memcpy(h_ref_out.data() + (size_t) e * T * K, d_v.data(), d_v.size() * 4);
             }
 
@@ -292,19 +323,31 @@ int main() {
             ck(cudaMemcpy(d_dst, h_dst.data(), E * T * 4, cudaMemcpyHostToDevice), "h2d");
             ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice), "h2d");
 
-            auto run_moe = [&] {
-                sm86_iq3s_soa_moe_gu_silu(d_ptrs, d_start, d_ng, d_tok, E * T, gu_sz, K, FF, d_x, d_h, nullptr, E);
-                sm86_iq3s_soa_moe_down(d_ptrs, d_start, d_ng, d_dst, E * T, 2 * gu_sz, K, FF, d_h, d_out, nullptr, E);
-            };
+            auto run_gu = [&] { sm86_iq3s_soa_moe_gu_silu(d_ptrs, d_start, d_ng, d_tok, E * T, gu_sz, K, FF, d_x, d_h, nullptr, E, T); };
+            auto run_dn = [&] { sm86_iq3s_soa_moe_down(d_ptrs, d_start, d_ng, d_dst, E * T, 2 * gu_sz, K, FF, d_h, d_out, nullptr, E); };
+            auto run_moe = [&] { run_gu(); run_dn(); };
             run_moe();
             ck(cudaDeviceSynchronize(), "sync");
             std::vector<float> h_gpu_out(h_ref_out.size());
             ck(cudaMemcpy(h_gpu_out.data(), d_out, h_gpu_out.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+            const double us_gu = bench_us(run_gu);
+            const double us_dn = bench_us(run_dn);
             const double us = bench_us(run_moe);
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "IQ3_S SoA MoE (8 exp, T=%d, GU+SiLU+Dn)", T);
             report(lbl, compare_f32(h_ref_out, h_gpu_out), 2e-3, 0.999999,
                    (double) (E * blob_sz) / (us * 1e3), us);
+            std::printf("   -> split: GU+SiLU %.1f us (%.1f GB/s) | Down %.1f us (%.1f GB/s)\n",
+                        us_gu, (double) (E * 2 * gu_sz) / (us_gu * 1e3), us_dn, (double) (E * d_sz) / (us_dn * 1e3));
+            if (T == 1) {
+                moe_t1_save = h_gpu_out;
+            } else if (T == 8) {
+                std::vector<float> moe_t8_tok0((size_t) E * K);
+                for (int e = 0; e < E; ++e) {
+                    std::memcpy(moe_t8_tok0.data() + (size_t) e * K, h_gpu_out.data() + (size_t) (e * T) * K, (size_t) K * 4);
+                }
+                report("IQ3_S SoA MoE T=1 vs T=8 Drift", compare_f32(moe_t1_save, moe_t8_tok0), 0.0, 1.0, 0.0, 0.0);
+            }
             cudaFree(d_ptrs); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_tok); cudaFree(d_dst);
             cudaFree(d_x); cudaFree(d_h); cudaFree(d_out);
         }
@@ -370,15 +413,18 @@ int main() {
             cudaFree(d_wf16);
         }
 
+        std::vector<float> h_x_q4_64((size_t) 64 * K);
+        std::vector<uint16_t> h_xf16_q4_64((size_t) 64 * K);
+        for (size_t i = 0; i < h_x_q4_64.size(); ++i) {
+            const __half hv = __float2half_rn(nd(rng));
+            h_x_q4_64[i] = __half2float(hv);
+            std::memcpy(&h_xf16_q4_64[i], &hv, 2);
+        }
+        std::vector<float> q4_m1_save;
         for (int M : {1, 8, 16, 64}) {
-            std::vector<float> h_x((size_t) M * K);
-            std::vector<uint16_t> h_xf16((size_t) M * K);
-            for (size_t i = 0; i < h_x.size(); ++i) {
-                const __half hv = __float2half_rn(nd(rng));
-                h_x[i] = __half2float(hv);
-                std::memcpy(&h_xf16[i], &hv, 2);
-            }
-            auto y_ref = ref_gemm(h_x, h_wf32, M, R, K);
+            std::vector<float> h_x(h_x_q4_64.begin(), h_x_q4_64.begin() + (size_t) M * K);
+            std::vector<uint16_t> h_xf16(h_xf16_q4_64.begin(), h_xf16_q4_64.begin() + (size_t) M * K);
+            auto y_ref = ref_gemm(quant_dequant_q8_1_cpu(h_x, M, K), h_wf32, M, R, K);
             ck(cudaMalloc(&d_x, h_x.size() * 4), "m");
             ck(cudaMalloc(&d_xf16, h_xf16.size() * 2), "m");
             ck(cudaMalloc(&d_y, y_ref.size() * 4), "m");
@@ -398,6 +444,13 @@ int main() {
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "Q4_K Asym Marlin %s (4096x2048, M=%d)", M >= 4 ? "TC  " : "GEMV", M);
             report(lbl, compare_f32(y_ref, y_gpu), 2e-3, 0.999999, (double) marlin_bytes / (us * 1e3), us);
+            if (M == 1) {
+                q4_m1_save = y_gpu;
+            } else if (M == 8 || M == 64) {
+                std::vector<float> y_row0(y_gpu.begin(), y_gpu.begin() + R);
+                std::snprintf(lbl, sizeof(lbl), "Q4_K Asym Marlin M=1 vs M=%d Drift", M);
+                report(lbl, compare_f32(q4_m1_save, y_row0), 0.0, 1.0, 0.0, 0.0);
+            }
             cudaFree(d_x); cudaFree(d_xf16); cudaFree(d_y);
         }
         cudaFree(d_raw); cudaFree(d_qs); cudaFree(d_dm); cudaFree(d_wf32);
@@ -433,12 +486,13 @@ int main() {
 
         std::vector<float> h_mid((size_t) E * T * FF);
         for (auto& v : h_mid) v = nd(rng);
+        auto h_mid_q = quant_dequant_q8_1_cpu(h_mid, E * T, FF);
         std::vector<int32_t> h_start(E + 1), h_dst(E * T);
         std::vector<float> h_ref_out((size_t) E * T * K, 0.0f);
         for (int e = 0; e < E; ++e) {
             h_start[e] = e * T;
             for (int t = 0; t < T; ++t) h_dst[e * T + t] = e * T + t;
-            std::vector<float> xe(h_mid.begin() + (size_t) e * T * FF, h_mid.begin() + (size_t) (e + 1) * T * FF);
+            std::vector<float> xe(h_mid_q.begin() + (size_t) e * T * FF, h_mid_q.begin() + (size_t) (e + 1) * T * FF);
             auto dv = ref_gemm(xe, wd_ref[e], T, K, FF);
             std::memcpy(h_ref_out.data() + (size_t) e * T * K, dv.data(), dv.size() * 4);
         }

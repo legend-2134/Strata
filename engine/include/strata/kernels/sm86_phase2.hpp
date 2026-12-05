@@ -44,7 +44,7 @@ void sm86_iq3s_soa_dequant_gu_f16(const void* gate_soa, const void* up_soa, int 
 /// shared-memory iq3s_grid LUT, fuses silu(gate) * up in registers -> H[e][n_ff] FP32.
 void sm86_iq3s_soa_moe_gu_silu(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                                const int32_t* ent_tok, int64_t cap_groups, size_t up_off, int n_embd, int n_ff,
-                               const float* x_f32, float* h_out, void* stream, int64_t grid_groups = 0);
+                               const float* x_f32, float* h_out, void* stream, int64_t grid_groups = 0, int n_tok = 0);
 
 /// Grouped MoE SoA IQ3_S down projection: reads H[e][n_ff] FP32 -> writes out[ent_dst[e]][n_embd] FP32.
 void sm86_iq3s_soa_moe_down(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,

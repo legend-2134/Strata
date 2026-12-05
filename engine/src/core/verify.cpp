@@ -3077,7 +3077,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const float* x_moe = mixed_ + (size_t) tb * N;
                     float* h_buf = reinterpret_cast<float*>(hit_scratch_);
                     strata::kernels::sm86_iq3s_soa_moe_gu_silu(gp, gs, gn, gtok, cap, f.up_off,
-                                                               (int) f.n_embd, (int) f.n_ff, x_moe, h_buf, cs, gy);
+                                                               (int) f.n_embd, (int) f.n_ff, x_moe, h_buf, cs, gy, n);
                     if (f.d_type == 21) {
                         strata::kernels::sm86_iq3s_soa_moe_down(gp, gs, gn, gdst, cap, f.down_off,
                                                                 (int) f.n_embd, (int) f.n_ff, h_buf, dst_buf, cs, gy);
