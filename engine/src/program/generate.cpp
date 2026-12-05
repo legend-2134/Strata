@@ -1142,6 +1142,7 @@ struct Options {
     /// it there instead of the MTP's drafts, where the MTP's own first guess agrees and the draft policy expects it to
     /// pay (strata/spec/draft_policy.hpp).  On by default; 0 = MTP only.
     int suffix_draft = 3;
+    bool suffix_draft_set = false;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// --lookup-chain K (opt-in, 0 = off): prompt lookup CHAINED after the MTP's proposal.  The suffix drafter matches
@@ -4034,7 +4035,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--no-trim-stage-weights") { o.trim_stage_weights = false; o.trim_stage_flag = 0; }
-        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
+        else if (a == "--suffix-draft") { o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft"))); o.suffix_draft_set = true; }
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
         else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
@@ -13099,6 +13100,17 @@ int main(int argc, char** argv) {
             for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048);
         };
 #endif
+        int serve_tree_spec_cfg = -1;   // -1 = auto EMA ({W1, W4, W8}), 0 = off, 4/8/12/16 = fixed
+        if (const char* tse = std::getenv("STRATA_TREE_SPEC")) {
+            if (std::strcmp(tse, "0") == 0 || std::strcmp(tse, "off") == 0 || std::strcmp(tse, "false") == 0) serve_tree_spec_cfg = 0;
+            else if (std::strcmp(tse, "auto") == 0) serve_tree_spec_cfg = -1;
+            else {
+                const int v = std::atoi(tse);
+                serve_tree_spec_cfg = (v >= 16) ? 16 : (v >= 12 ? 12 : (v >= 8 ? 8 : (v >= 4 ? 4 : 0)));
+            }
+        }
+        const int serve_tree_max_b = (serve_tree_spec_cfg > 0) ? serve_tree_spec_cfg : 8;
+        bool serve_tree_spec_on = false;
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
             std::string why_not;
             df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
@@ -13106,12 +13118,22 @@ int main(int argc, char** argv) {
             // where the drafter's weights come from: the last stage's card by default (its head rows and embedding path), as the MTP's
             const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
+            const bool serve_tree_want = serve_tree_spec_cfg != 0 && o.spec >= 8 && o.batch == 0 && !multi_gpu &&
+                                         !o.draft_auto && ss.qsa_states[ss.qsa_primary()].kv_q4 && ver.ar_live();
             if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1) ||
-                     !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
+                     !df2.prepare((df2_chain || serve_tree_want) ? df2.landing() : ver.tap_dev(), why_not) ||
                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
+            }
+            if (why_not.empty() && serve_tree_want) {
+                std::string tree_err;
+                if (ver.prepare_tree(tree_err, serve_tree_max_b)) {
+                    serve_tree_spec_on = true;
+                } else {
+                    std::fprintf(stderr, "strata serve: tree-spec disabled (%s); falling back to linear DFlash2\n", tree_err.c_str());
+                }
             }
             if (!why_not.empty()) {
                 std::fprintf(stderr, "strata serve: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring 0.25 GiB, "
@@ -13125,10 +13147,11 @@ int main(int argc, char** argv) {
             } else {
                 if (multi_gpu) df2_stage_prompt_taps_install();
                 else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
-                std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, graphs captured in %.0f ms); windows up to %d tokens; %s%s\n",
+                std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, graphs captured in %.0f ms); windows up to %d tokens; %s%s%s\n",
                              o.draft_model.c_str(), df2.ms_capture, o.spec, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback",
                              df2_chain ? (std::string("; layer split: the drafter is on CUDA") + std::to_string(df2.device()) + " (" + (df2_on_last ? "last" : "first") +
-                                          " stage), the other stages' taps are gathered onto it").c_str() : "");
+                                          " stage), the other stages' taps are gathered onto it").c_str() : "",
+                             serve_tree_spec_on ? (std::string(" [tree-spec ON: ") + (serve_tree_spec_cfg > 0 ? ("W" + std::to_string(serve_tree_spec_cfg)) : "auto-EMA {W1,W4,W8}") + "]").c_str() : "");
             }
         }
         // the taps of the window just run (rows 0..rows-1), where the drafter reads them: the verifier's own buffer on one card; on a layer split every
@@ -21893,6 +21916,316 @@ int main(int argc, char** argv) {
             auto draft_df2 = [&](int) -> bool { return false; };
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
+#if defined(STRATA_HAVE_DFLASH2)
+            if (!pl_ran && !cancelled && produced_n < cap_now() && serve_tree_spec_on && req_df2 &&
+                !o.draft_auto && !gated_proposal && merge_T == 0 && hist_n == 0 && req_logprobs < 0 &&
+                fol == nullptr && req_sp.logit_bias == nullptr) {
+                // Phase 3.5/4: Branch-safe calibrated tree speculation ({W=1, W=4, W=8}) in single-stream --serve mode.
+                constexpr int kMaxTree = strata::kernels::kTreeMaxNodes;
+                int32_t tree_tok[kMaxTree] = {}, tree_par[kMaxTree] = {};
+                float tree_prob[kMaxTree] = {};
+                int tree_n = 1;
+                const float min_child_p = [] {
+                    const char* e = std::getenv("STRATA_TREE_MIN_P");
+                    return (e && e[0]) ? std::max(0.005f, (float) std::atof(e)) : 0.04f;
+                }();
+                const bool tree_sfx_on = o.suffix_draft_set && o.suffix_draft > 0;
+                const bool greedy_mode = req_sp.greedy || req_sp.temperature <= 0.0f;
+                std::mt19937_64 trng(req_sp.seed != 0 ? (uint64_t) req_sp.seed : (1337ull ^ (uint64_t) p));
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                std::vector<float> logits_row;
+                if (!greedy_mode) logits_row.resize((size_t) ver.vocab());
+
+                // Calibrated auto-EMA over {W=1, W=4, W=8} (W=4 sticky workhorse)
+                double acc_ema = 2.00;
+                int cur_W = (serve_tree_spec_cfg > 0) ? serve_tree_spec_cfg : 4;
+                int throttle_toks = 0;
+
+                auto choose_next_W = [&](int accepted_toks, bool was_probe) -> int {
+                    if (serve_tree_spec_cfg > 0) return serve_tree_spec_cfg;
+                    if (cur_W == 1 && !was_probe) {
+                        throttle_toks += 1;
+                        if (throttle_toks >= 32) { throttle_toks = 0; return 4; }
+                        return 1;
+                    }
+                    acc_ema = 0.85 * acc_ema + 0.15 * (double) accepted_toks;
+                    if (was_probe) {
+                        if (accepted_toks >= 2) { acc_ema = std::max(acc_ema, 1.50); return 4; }
+                        throttle_toks = 0;
+                        return 1;
+                    }
+                    if (cur_W == 8) return (acc_ema < 2.55) ? 4 : 8;
+                    if (acc_ema >= 2.75) return 8;
+                    if (acc_ema < 1.25) { throttle_toks = 0; return 1; }
+                    return 4;
+                };
+
+                auto sample_filtered_p = [&](int node_idx, std::vector<float>& probs_out) -> bool {
+                    if (!ver.copy_logits(node_idx, logits_row.data())) return false;
+                    const size_t V = logits_row.size();
+                    probs_out.assign(V, 0.0f);
+                    const int k_cap = (req_sp.top_k > 0 && req_sp.top_k <= 64) ? req_sp.top_k : 64;
+                    const float inv_t = 1.0f / std::max(req_sp.temperature, 1e-5f);
+                    // Single-pass top-k_cap selection (matching sampler.hpp)
+                    std::pair<float, int32_t> top[64];
+                    int ntop = 0;
+                    float min_v = -1e30f;
+                    int min_i = 0;
+                    for (size_t v = 0; v < V; ++v) {
+                        const float lv = logits_row[v];
+                        if (ntop < k_cap) {
+                            top[ntop] = {lv, (int32_t) v};
+                            if (ntop == 0 || lv < min_v) { min_v = lv; min_i = ntop; }
+                            ++ntop;
+                        } else if (lv > min_v) {
+                            top[min_i] = {lv, (int32_t) v};
+                            min_v = top[0].first; min_i = 0;
+                            for (int j = 1; j < ntop; ++j) if (top[j].first < min_v) { min_v = top[j].first; min_i = j; }
+                        }
+                    }
+                    std::sort(top, top + ntop, [](const auto& a, const auto& b) { return a.first > b.first; });
+                    const float mx = top[0].first * inv_t;
+                    float ps[64];
+                    double sum = 0.0;
+                    for (int j = 0; j < ntop; ++j) {
+                        ps[j] = std::exp(top[j].first * inv_t - mx);
+                        sum += (double) ps[j];
+                    }
+                    const float inv_s = sum > 0.0 ? (float) (1.0 / sum) : 0.0f;
+                    for (int j = 0; j < ntop; ++j) ps[j] *= inv_s;
+                    const float p_max = ps[0];
+                    int keep = ntop;
+                    if (req_sp.min_p > 0.0f) {
+                        const float thr = req_sp.min_p * p_max;
+                        keep = std::max(1, req_sp.min_keep);
+                        while (keep < ntop && ps[keep] >= thr) ++keep;
+                    }
+                    if (req_sp.top_p < 1.0f) {
+                        double cdf = 0.0;
+                        int kp = 0;
+                        for (int j = 0; j < keep; ++j) {
+                            cdf += (double) ps[j];
+                            kp = j + 1;
+                            if (kp >= std::max(1, req_sp.min_keep) && cdf >= (double) req_sp.top_p) break;
+                        }
+                        keep = kp;
+                    }
+                    double fsum = 0.0;
+                    for (int j = 0; j < keep; ++j) fsum += (double) ps[j];
+                    const float finv = fsum > 0.0 ? (float) (1.0 / fsum) : 0.0f;
+                    for (int j = 0; j < keep; ++j) probs_out[(size_t) top[j].second] = ps[j] * finv;
+                    return true;
+                };
+
+                bool have_tree = false;
+                bool next_is_probe = false;
+                while (!cancelled && produced_n < cap_now()) {
+                    const Clock::time_point tw0 = Clock::now();
+                    const bool initial = first_window;
+                    const int room = (int) std::min<int64_t>(o.max_context - p, cap_now() - produced_n);
+                    if (room <= 0) break;
+                    if (kvg.on && p + 16 + 64 > kvg.cells && !kvg_ensure(p + 16 + 64, adapt_quiesce)) {
+                        std::printf("ERR the K/V cannot grow: no VRAM is left\n");
+                        return 1;
+                    }
+                    int32_t acc_nodes[kMaxTree] = {};
+                    int32_t emitted[kMaxTree] = {};
+                    int32_t committed_in[kMaxTree] = {};
+                    int n_keep = 0;
+                    int round_W = 1;
+
+                    if (initial || !have_tree || cur_W == 1 || room <= 1) {
+                        int32_t y0 = 0;
+                        exit_if_gpu_fatal("");
+                        if (!ver.run(1, &x, p, win_pool_fn, win_pool_user, &y0, err) || drive.d.failed) {
+                            exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
+                            std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                            return 1;
+                        }
+                        if (stop_skip && stop_req.load() && strata::core::serve_skip_stopped_window(true, true, false, first_window, ver.commit_deferred())) {
+                            finish = "cancel"; break;
+                        }
+                        if (!greedy_mode) {
+                            std::vector<float> p_dist;
+                            if (sample_filtered_p(0, p_dist)) {
+                                double u = u01(trng), cdf = 0.0;
+                                for (size_t v = 0; v < p_dist.size(); ++v) {
+                                    if (p_dist[v] <= 0.0f) continue;
+                                    cdf += (double) p_dist[v];
+                                    y0 = (int32_t) v;
+                                    if (u <= cdf) break;
+                                }
+                            }
+                        }
+                        if (!ver.commit(1, err)) {
+                            exit_if_gpu_fatal(err);
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) { finish = "nonfinite"; break; }
+                        first_window = false;
+                        acc_nodes[0] = 0;
+                        committed_in[0] = x;
+                        emitted[0] = y0;
+                        n_keep = 1;
+                        round_W = 1;
+                    } else {
+                        const int use_n = std::min(tree_n, serve_tree_max_b);
+                        exit_if_gpu_fatal("");
+                        if (!ver.run_tree(use_n, tree_tok, tree_par, p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
+                            exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
+                            std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                            return 1;
+                        }
+                        if (stop_skip && stop_req.load() && strata::core::serve_skip_stopped_window(true, true, false, false, true)) {
+                            finish = "cancel"; break;
+                        }
+                        round_W = (use_n <= 4) ? 4 : (use_n <= 8 ? 8 : (use_n <= 12 ? 12 : 16));
+                        int cur = 0;
+                        acc_nodes[0] = 0;
+                        committed_in[0] = tree_tok[0];
+                        n_keep = 1;
+                        if (greedy_mode) {
+                            while (true) {
+                                const int32_t y = outv[(size_t) cur];
+                                emitted[n_keep - 1] = y;
+                                const bool is_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                                const bool hit_hold = hold_on && (int64_t) y == req_hold_id;
+                                if (is_eos || hit_hold || n_keep >= room || n_keep >= kMaxTree) break;
+                                int matched_child = -1;
+                                for (int c = cur + 1; c < use_n; ++c) {
+                                    if (tree_par[c] == cur && tree_tok[c] == y) { matched_child = c; break; }
+                                }
+                                if (matched_child < 0) break;
+                                cur = matched_child;
+                                acc_nodes[n_keep] = cur;
+                                committed_in[n_keep] = tree_tok[cur];
+                                ++n_keep;
+                            }
+                        } else {
+                            std::vector<float> p_res;
+                            while (true) {
+                                if (!sample_filtered_p(cur, p_res)) {
+                                    std::printf("ERR tree copy_logits failed\n");
+                                    return 1;
+                                }
+                                int children[kMaxTree], nc = 0;
+                                for (int c = cur + 1; c < use_n; ++c)
+                                    if (tree_par[c] == cur) children[nc++] = c;
+                                int accepted_c = -1;
+                                for (int ci = 0; ci < nc; ++ci) {
+                                    const int c = children[ci];
+                                    const int32_t v = tree_tok[c];
+                                    const double pv = (v >= 0 && (size_t) v < p_res.size()) ? (double) p_res[(size_t) v] : 0.0;
+                                    const double qv = std::max((double) tree_prob[c], 1e-12);
+                                    if (u01(trng) < std::min(1.0, pv / qv)) { accepted_c = c; break; }
+                                    if (v >= 0 && (size_t) v < p_res.size() && pv > 0.0) {
+                                        p_res[(size_t) v] = (float) std::max(0.0, pv - qv);
+                                        double s = 0.0;
+                                        for (float xp : p_res) if (xp > 0.0f) s += (double) xp;
+                                        if (s > 0.0) { const float is = (float) (1.0 / s); for (float& xp : p_res) if (xp > 0.0f) xp *= is; }
+                                    }
+                                }
+                                if (accepted_c >= 0) {
+                                    const int32_t y = tree_tok[accepted_c];
+                                    emitted[n_keep - 1] = y;
+                                    const bool is_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                                    const bool hit_hold = hold_on && (int64_t) y == req_hold_id;
+                                    if (is_eos || hit_hold || n_keep >= room || n_keep >= kMaxTree) break;
+                                    cur = accepted_c;
+                                    acc_nodes[n_keep] = cur;
+                                    committed_in[n_keep] = tree_tok[cur];
+                                    ++n_keep;
+                                } else {
+                                    double u = u01(trng), cdf = 0.0;
+                                    int32_t bonus = outv[(size_t) cur];
+                                    for (size_t v = 0; v < p_res.size(); ++v) {
+                                        if (p_res[v] <= 0.0f) continue;
+                                        cdf += (double) p_res[v];
+                                        bonus = (int32_t) v;
+                                        if (u <= cdf) break;
+                                    }
+                                    emitted[n_keep - 1] = bonus;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!ver.commit_tree(acc_nodes, n_keep, err)) {
+                            exit_if_gpu_fatal(err);
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        if (nonfinite_hit(ver, "decode")) { finish = "nonfinite"; break; }
+                    }
+                    const Clock::time_point tw1 = Clock::now();
+                    for (int i = 0; i < n_keep; ++i) consumed.push_back(committed_in[i]);
+                    df2.note_rows(committed_in, n_keep, p);
+                    draft_offered += (round_W > 1 ? tree_n - 1 : 0);
+                    draft_accepted += (n_keep - 1);
+                    bool eos = false;
+                    for (int i = 0; i < n_keep && produced_n < cap_now() && !eos; ++i) {
+                        std::printf("T %d\n", (int) emitted[i]);
+                        if (hold_on && (int64_t) emitted[i] == req_hold_id) hold_on = false;
+                        if (dump_on) dump_ids.push_back(emitted[i]);
+                        strata::core::progress_beat();
+                        ++produced_n;
+                        if (sfx_on) sfx.append(emitted[i]);
+                        eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) emitted[i]) != o.eos_ids.end();
+                    }
+                    std::fflush(stdout);
+                    ++rounds;
+                    ++dec_windows; dec_T += round_W;
+                    const bool done_req = eos || produced_n >= cap_now() || stop_req.load();
+                    if (!ver.gather_tree_taps(df2.landing(), df2.device(), acc_nodes, n_keep, df2.stream(), err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                    if (done_req) {
+                        if (!df2.context(df2.landing(), n_keep, p, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        dt_run += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+                        if (eos) finish = "stop";
+                        else if (stop_req.load()) finish = "cancel";
+                        break;
+                    }
+                    const int prev_W = cur_W;
+                    if (!initial) cur_W = choose_next_W(n_keep, next_is_probe);
+                    next_is_probe = (!initial && prev_W == 1 && cur_W == 4);
+                    const int32_t next_anchor = emitted[n_keep - 1];
+                    int sfx_k = 0;
+                    if (tree_sfx_on && cur_W > 1) {
+                        const int sfx_want = std::min(cur_W - 1, 7);
+                        sfx_k = sfx.propose(sfx_want, sbuf.data());
+                    }
+                    if (cur_W == 1) {
+                        if (!df2.context_async(df2.landing(), n_keep, p, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        have_tree = false;
+                    } else if (tree_sfx_on && sfx_k >= 3 && sfx.last_match() >= 6) {
+                        if (!df2.context_async(df2.landing(), n_keep, p, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        tree_tok[0] = next_anchor; tree_par[0] = -1; tree_prob[0] = 1.0f;
+                        tree_n = 1 + sfx_k;
+                        for (int j = 0; j < sfx_k; ++j) { tree_tok[1 + j] = sbuf[(size_t) j]; tree_par[1 + j] = j; tree_prob[1 + j] = 1.0f; }
+                        have_tree = true;
+                    } else {
+                        const int max_n = std::min(cur_W, serve_tree_max_b);
+                        if (!df2.draft_tree(df2.landing(), n_keep, p, next_anchor, max_n, min_child_p,
+                                            tree_tok, tree_par, tree_prob, &tree_n, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        have_tree = (tree_n > 1);
+                    }
+                    const Clock::time_point tw2 = Clock::now();
+                    dt_run += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+                    dt_draft += std::chrono::duration<double, std::milli>(tw2 - tw1).count();
+                    x = next_anchor;
+                    p += n_keep;
+                }
+                if (!ver.wait_commit(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+            } else
+#endif
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -23725,10 +24058,11 @@ int main(int argc, char** argv) {
                 tree_spec_cfg = (v >= 16) ? 16 : (v >= 12 ? 12 : (v >= 8 ? 8 : (v >= 4 ? 4 : 0)));
             }
         }
+        const int tree_max_bucket = (tree_spec_cfg > 0) ? tree_spec_cfg : 8;
         const bool tree_spec_want = use_df2 && tree_spec_cfg != 0 && o.spec >= 8 &&
                                     ss.qsa_states[ss.qsa_primary()].kv_q4 && o.batch == 0 && !multi_gpu &&
                                     std::getenv("STRATA_SPEC_T_CYCLE") == nullptr;
-        const int ver_max_t = tree_spec_want ? std::max(o.spec, (int) strata::kernels::kTreeMaxNodes) : o.spec;
+        const int ver_max_t = tree_spec_want ? std::max(o.spec, tree_max_bucket) : o.spec;
         if (use_df2) ver.set_taps(df2.tap_layers());
 #else
         const int ver_max_t = o.spec;
@@ -23765,7 +24099,7 @@ int main(int argc, char** argv) {
         if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), %s%s\n", o.draft_model.c_str(), df2.ms_capture, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback", tree_spec_on ? " [Phase 3 tree-spec ON]" : "");
         else if (o.draft == "dflash2" && o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // fell back: the MTP's own window
         const bool use_tree_spec = use_df2 && tree_spec_on;
-        if (use_tree_spec && !ver.prepare_tree(err)) {
+        if (use_tree_spec && !ver.prepare_tree(err, tree_max_bucket)) {
             std::fprintf(stderr, "strata generate: tree-spec pre-capture failed (%s)\n", err.c_str());
             return 1;
         }
@@ -24235,9 +24569,10 @@ int main(int argc, char** argv) {
             std::vector<float> logits_row;
             if (!greedy_mode) logits_row.resize((size_t) ver.vocab());
 
-            // Rolling alpha_ema controller (hysteresis over W in {1, 4, 8, 12, 16} + 32-token periodic probe when at W=1)
-            double alpha_ema = 1.6;
-            int cur_W = (tree_spec_cfg > 0) ? tree_spec_cfg : 8;
+            // Rolling acc_ema controller (tracks accepted_tok/round over {W=1, W=4, W=8}; W=4 sticky workhorse)
+            const bool tree_sfx_on = o.suffix_draft_set && o.suffix_draft > 0;
+            double acc_ema = 2.00;
+            int cur_W = (tree_spec_cfg > 0) ? tree_spec_cfg : 4;
             int throttle_toks = 0;
             int64_t sibling_accepts = 0;
             int64_t bucket_rounds[17] = {};
@@ -24245,25 +24580,23 @@ int main(int argc, char** argv) {
             double steady_ms = 0.0;
             int64_t steady_toks = 0;
 
-            auto choose_next_W = [&](int accepted_drafts, bool was_probe) -> int {
+            auto choose_next_W = [&](int accepted_toks, bool was_probe) -> int {
                 if (tree_spec_cfg > 0) return tree_spec_cfg;
                 if (cur_W == 1 && !was_probe) {
                     throttle_toks += 1;
-                    if (throttle_toks >= 16) { throttle_toks = 0; return 4; }   // 16-token recovery probe at cheap W=4
+                    if (throttle_toks >= 32) { throttle_toks = 0; return 4; }   // 32-token recovery probe at cheap W=4
                     return 1;
                 }
-                alpha_ema = 0.85 * alpha_ema + 0.15 * (double) accepted_drafts;
+                acc_ema = 0.85 * acc_ema + 0.15 * (double) accepted_toks;
                 if (was_probe) {
-                    if (accepted_drafts >= 1) { alpha_ema = std::max(alpha_ema, 0.70); return 4; }
+                    if (accepted_toks >= 2) { acc_ema = std::max(acc_ema, 1.50); return 4; }
                     throttle_toks = 0;
                     return 1;
                 }
-                if (alpha_ema >= 3.20) return 16;
-                if (alpha_ema >= 2.20) return 12;
-                if (alpha_ema >= 1.45) return 8;
-                if (alpha_ema >= 0.45) return 4;
-                throttle_toks = 0;
-                return 1;
+                if (cur_W == 8) return (acc_ema < 2.55) ? 4 : 8;
+                if (acc_ema >= 2.75) return 8;
+                if (acc_ema < 1.25) { throttle_toks = 0; return 1; }
+                return 4;
             };
 
             auto sample_softmax_p = [&](int node_idx, std::vector<float>& probs_out) -> bool {
@@ -24445,13 +24778,15 @@ int main(int argc, char** argv) {
                     break;
                 }
 
-                // Choose next round's tree width via EMA hysteresis controller
+                // Choose next round's tree width via calibrated EMA hysteresis controller (accepted_tok/round = n_keep)
                 const int prev_W = cur_W;
-                if (!initial) cur_W = choose_next_W(a, next_is_probe);
+                if (!initial) cur_W = choose_next_W(n_keep, next_is_probe);
                 next_is_probe = (!initial && prev_W == 1 && cur_W == 4);
 
-                // Keep prompt-lookup suffix index updated when --suffix-draft > 0
-                for (int i = 0; i < n_keep; ++i) sfx.append(emitted[i]);
+                // Keep prompt-lookup suffix index updated when explicitly enabled via --suffix-draft > 0
+                if (tree_sfx_on) {
+                    for (int i = 0; i < n_keep; ++i) sfx.append(emitted[i]);
+                }
 
                 // Gather taps strictly along accepted_nodes[0..n_keep-1] -> advance 2K BF16 ring & build next tree
                 const int32_t next_anchor = emitted[n_keep - 1];
@@ -24460,7 +24795,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 int sfx_k = 0;
-                if (o.suffix_draft > 0 && cur_W > 1) {
+                if (tree_sfx_on && cur_W > 1) {
                     const int sfx_want = std::min(cur_W - 1, 7);   // depth <= 7
                     sfx_k = sfx.propose(sfx_want, sbuf.data());
                 }
@@ -24471,8 +24806,8 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     have_tree = false;
-                } else if (sfx_k >= 3 && sfx.last_match() >= 4) {
-                    // Strong suffix match: build a fast 0-ms chain tree while updating DFlash2 2K ring asynchronously
+                } else if (tree_sfx_on && sfx_k >= 3 && sfx.last_match() >= 6) {
+                    // Strong suffix match (>= 6 exact prompt tokens): fast 0-ms chain tree while updating DFlash2 2K ring asynchronously
                     if (!df2.context_async(df2.landing(), n_keep, p, err)) {
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                         return 1;
@@ -24486,7 +24821,7 @@ int main(int argc, char** argv) {
                     }
                     have_tree = true;
                 } else {
-                    const int max_n = std::min(cur_W, kMaxTree);
+                    const int max_n = std::min(cur_W, tree_max_bucket);
                     if (!df2.draft_tree(df2.landing(), n_keep, p, next_anchor, max_n, min_child_p,
                                         tree_tok, tree_par, tree_prob, &tree_n, err)) {
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());

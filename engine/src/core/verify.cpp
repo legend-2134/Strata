@@ -6910,11 +6910,11 @@ void Verifier::stage_tree_inputs(int B, int n_nodes, const int32_t* tokens, cons
     for (int t = 0; t < n_nodes; ++t) last_tokens_[t] = tokens[t];
 }
 
-bool Verifier::prepare_tree(std::string& err) {
+bool Verifier::prepare_tree(std::string& err, int max_bucket) {
     if (!ar_on()) return true;   // only pre-capture when all-resident single-stage
     if (!ensure_tree_buffers(err) || !capture_tree_commit(err)) return false;
     for (int B : {4, 8, 12, 16}) {
-        if (B <= max_t_ && !capture_tree(B, err)) return false;
+        if (B <= max_t_ && B <= max_bucket && !capture_tree(B, err)) return false;
     }
     return true;
 }

@@ -242,8 +242,8 @@ public:
     /// Phase 3: Gather DFlash2 taps strictly at `accepted_nodes[0..n_keep-1]` in root-to-leaf order into `landing`.
     bool gather_tree_taps(float* landing, int landing_device, const int32_t* accepted_nodes, int n_keep,
                           cudaStream_t wait_stream, std::string& err);
-    /// Pre-capture static tree buckets B in {8, 12, 16} + tree commit graph.
-    bool prepare_tree(std::string& err);
+    /// Pre-capture static tree buckets up to max_bucket (default 16; auto-EMA uses 8 -> {W4, W8}) + tree commit graph.
+    bool prepare_tree(std::string& err, int max_bucket = 16);
 
     /// Is the last window's state change still undone (only `commit` / `pl_commit_async` advances it)?  False for a one-token
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
