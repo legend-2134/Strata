@@ -1473,9 +1473,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     {
         strata::kernels::Sm86DenseEntry p2_e{};
         if (strata::kernels::sm86_dense_lookup(W_blocks, p2_e) && p2_e.n_in == (int) K && p2_e.n_out == (int) N) {
-            if (p2_e.kind == strata::kernels::Sm86DenseKind::Q4kMarlin && beta == 0.0f && T <= 64) {
-                strata::kernels::sm86_q4k_marlin_gemm_f16(p2_e.primary, p2_e.secondary, X, Y, (int) K, (int) N, (int) T,
-                                                          (int) (ldx > 0 ? ldx : K), (int) (ldy > 0 ? ldy : N), stream_);
+            if (beta == 0.0f && T <= 64 &&
+                strata::kernels::sm86_try_gemm_f16(W_blocks, X, Y, (int) K, (int) N, (int) T,
+                                                   (int) (ldx > 0 ? ldx : K), (int) (ldy > 0 ? ldy : N), stream_)) {
                 return;
             }
             if (N * K > scratch_elems_) {

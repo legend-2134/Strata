@@ -119,7 +119,8 @@ void sm86_hc_pin_l2(void* mid_buf, size_t bytes, void* stream);
 ///   Kernel 1: fused RMSNorm + gr_down (8192->256) + inject (8192->4) -> L2-resident 260 x T buffer
 ///   Kernel 2: fused SiLU + gr_up (256->8192) + sigmoid gate + 4-stream mix + pending R_out update
 /// Uses mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 for T >= 2 and vectorized uint4 BF16 for T == 1.
-bool sm86_hc_2kernel_read(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream);
+bool sm86_hc_2kernel_read(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
+                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
 
 // =========================================================================
 // 5. Runtime Registries (Dense Repacked Weights + ExpertCache SoA/Marlin)

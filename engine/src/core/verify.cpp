@@ -3218,7 +3218,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.hc_is_q4 = hd->hc_is_q4;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.mixed = head_mixed_ + t * N;
-                if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
+                if (qcnt_ != nullptr && !strata::kernels::sm86_phase2_enabled()) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
             }
             q8_head = fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs);
         }
@@ -3237,7 +3237,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.rs = rs_ + t * HC;
                 a.inject_out = head_inj_;
                 a.mixed = head_mixed_ + t * N;
-                if (qcnt_ != nullptr && head_ != nullptr && head_->loaded()) {
+                if (qcnt_ != nullptr && head_ != nullptr && head_->loaded() && !strata::kernels::sm86_phase2_enabled()) {
                     a.q8_cnt = qcnt_;
                     a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36;
                 }
@@ -3257,7 +3257,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
                 a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC; a.mixed = head_mixed_ + t * N;
-                if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
+                if (qcnt_ != nullptr && !strata::kernels::sm86_phase2_enabled()) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
             }
             q8_head = fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs);
         } else {

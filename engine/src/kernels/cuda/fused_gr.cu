@@ -4485,9 +4485,9 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         const char* v = std::getenv("STRATA_SM86_HC");
         return !(v != nullptr && v[0] == '0');
     }();
-    if (p2_hc_on && sm86_phase2_enabled() && n_tok >= 4 && !q8 && stamp_buf == nullptr &&
+    if (p2_hc_on && sm86_phase2_enabled() && n_tok >= 1 && !q8 &&
         a[0].s_down == nullptr && a[0].s_up == nullptr &&
-        sm86_hc_2kernel_read(m.a, n_tok, xn_scratch, stream)) {
+        sm86_hc_2kernel_read(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0)) {
         return false;
     }
 #endif
@@ -4659,6 +4659,17 @@ void fused_gr_v3_print_resources() {
 }
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
+#if !defined(__HIPCC__)
+    static const bool p2_hc_on = [] {
+        const char* v = std::getenv("STRATA_SM86_HC");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (p2_hc_on && sm86_phase2_enabled() && a != nullptr && n_tok >= 1 && n_tok <= 24 &&
+        a[0].q8_down == nullptr && a[0].q8_up == nullptr && a[0].s_down == nullptr && a[0].s_up == nullptr &&
+        sm86_hc_2kernel_read(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0)) {
+        return false;
+    }
+#endif
     if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
     if (n_tok > kFusedGrWideT || a == nullptr || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
@@ -4766,6 +4777,17 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         std::fprintf(stderr, "fused_gr_read: invalid arguments\n");
         std::exit(1);
     }
+#if !defined(__HIPCC__)
+    static const bool p2_hc_on = [] {
+        const char* v = std::getenv("STRATA_SM86_HC");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (p2_hc_on && sm86_phase2_enabled() &&
+        a.q8_down == nullptr && a.q8_up == nullptr && a.s_down == nullptr && a.s_up == nullptr &&
+        sm86_hc_2kernel_read(&a, 1, nullptr, stream, nullptr, 0)) {
+        return;
+    }
+#endif
     cudaStream_t st = (cudaStream_t) stream;
     constexpr size_t down_smem = kDownDynXn ? (size_t) D * 4 : 0;
     if (kDownDynXn) {
