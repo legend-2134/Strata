@@ -126,17 +126,17 @@ def build_prompt_pool(cycle_idx: int, n_prompts: int) -> list[tuple[str, int, fl
         r = rng.random()
         # Slightly varied temperature: 70% greedy (0.0) for crisp on-policy mode, 30% temp=0.6 for branch diversity
         temp = 0.0 if rng.random() < 0.70 else 0.6
-        if r < 0.34:
-            # Pure code implementation (~34%)
+        if r < 0.30:
+            # Pure code implementation (~30%, mostly direct non-thinking)
             lang = rng.choice(langs)
             topic = rng.choice(ds_topics)
             mt = rng.choice([512, 640, 768])
             p = (f"Implement a complete, production-grade {topic} in {lang}. "
                  f"Include clean modular abstractions, thorough edge-case handling, inline complexity notes, and self-contained unit tests. "
                  f"Variant #{cycle_idx * 10000 + i}.")
-            pool.append((p, mt, temp))
-        elif r < 0.48:
-            # Structured JSON & Tool-Use (~14%)
+            pool.append((p, mt, temp, rng.random() < 0.25))
+        elif r < 0.44:
+            # Structured JSON & Tool-Use (~14%, direct non-thinking)
             if rng.random() < 0.5:
                 dom = rng.choice(json_domains)
                 p = (f"Output a rich, strictly valid JSON document representing a detailed {dom} "
@@ -147,25 +147,25 @@ def build_prompt_pool(cycle_idx: int, n_prompts: int) -> list[tuple[str, int, fl
                 p = (f"You are an autonomous SRE coding agent {scen} (case #{cycle_idx}-{i}). "
                      f"Produce a multi-step tool-calling transcript alternating structured JSON tool invocations "
                      f"(shell, read_file, query_metrics, apply_patch) with concise diagnostic reasoning and final root-cause fix.")
-            pool.append((p, 512, temp))
-        elif r < 0.60:
-            # Math & Algorithms (~12%)
+            pool.append((p, 512, temp, rng.random() < 0.20))
+        elif r < 0.64:
+            # Math, Proofs & Algorithmic Reasoning (~20%, thinking ON for <think> traces!)
             fn = rng.choice(math_templates)
             p = fn(rng.randint(100, 999), rng.randint(100, 999), rng.randint(100, 999))
-            pool.append((p, 640, temp))
-        elif r < 0.75:
-            # Direct/Uncensored Heretic Technical & Analytical Chat (~15%)
+            pool.append((p, 768, temp, True))
+        elif r < 0.78:
+            # Direct/Uncensored Heretic Technical & Analytical Chat (~14%)
             base = rng.choice(heretic_tech)
             p = f"{base} Focus especially on concrete edge cases and failure modes (discussion #{cycle_idx}-{i})."
-            pool.append((p, 640, temp))
-        elif r < 0.90:
-            # Creative Literary Prose (~15%)
+            pool.append((p, 640, temp, rng.random() < 0.35))
+        elif r < 0.91:
+            # Creative Literary Prose (~13%, direct non-thinking)
             setting = rng.choice(prose_settings)
             p = (f"Write an original, atmospheric, richly detailed short story about {setting}. "
                  f"Use vivid sensory imagery, crisp dialogue, and an unexpected narrative turn (draft #{cycle_idx}-{i}).")
-            pool.append((p, 640, temp))
+            pool.append((p, 640, temp, False))
         else:
-            # Long-Context Multi-Document Synthesis (~10%)
+            # Long-Context Multi-Document Synthesis (~9%, mixed thinking)
             d1, d2, d3, d4 = rng.choice(synth_domains)
             excerpts = []
             for k in range(12):
@@ -178,7 +178,7 @@ def build_prompt_pool(cycle_idx: int, n_prompts: int) -> list[tuple[str, int, fl
             p = ("\n".join(excerpts) +
                  f"\n\nSynthesize all 12 documents into a structured technical report comparing {d1}, {d2}, {d3}, and {d4}, "
                  f"citing specific document IDs and numerical anomalies.")
-            pool.append((p, 512, temp))
+            pool.append((p, 512, temp, rng.random() < 0.40))
     return pool
 
 
@@ -232,6 +232,12 @@ def main() -> None:
     env = os.environ.copy()
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env["CUDA_VISIBLE_DEVICES"] = "1"
+    env["STRATA_NO_ACQUIRE"] = "1"
+    env["STRATA_EXP_MODE"] = "9"
+    env["STRATA_NV_CHUNK"] = "0"
+    env["STRATA_BF16_TC"] = "1"
+    env["STRATA_EMBED_VRAM"] = "1"
+    env["STRATA_PREFILL_WARM"] = "0"
     env["STRATA_SM86_PHASE2"] = "1"
     env["STRATA_DISTILL_DIR"] = args.out_dir
     env["LD_LIBRARY_PATH"] = CU13_LIB + ":" + env.get("LD_LIBRARY_PATH", "")
@@ -288,13 +294,14 @@ def main() -> None:
                         return
                     pi = next_idx[0]
                     next_idx[0] += 1
-                prompt, mt, temp = prompts[pi]
+                prompt, mt, temp, think_on = prompts[pi]
                 body = json.dumps({
                     "model": "qwen4",
                     "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": mt,
                     "temperature": temp,
                     "seed": 10000 + args.cycle * 1000 + pi,
+                    "chat_template_kwargs": {"enable_thinking": bool(think_on)},
                 }).encode()
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{args.port}/v1/chat/completions",
