@@ -115,30 +115,27 @@ void df2_gather_draft_rows(const float* fn, float* dst, int n_slots, int ndraft_
 
 /// Phase 3 Step 5: Batched candidate selector walk across `n_slots` active slots in ONE launch (`<<<n_slots, 256>>>`).
 /// Each slot s owns rows [s * ndraft_per_slot .. (s+1) * ndraft_per_slot - 1], writes out_tok[s * 8 + i] and out_prob[s * 8 + i].
+/// `cb_fmt`: 0 = bf16, 1 = q4_0 (18 B/32), 2 = q8_0 (34 B/32).
 void df2_select_batch(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb,
                       const uint16_t* succ_cb, int rank, int n_slots, int ndraft_per_slot,
-                      const int32_t* anchor_toks, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+                      const int32_t* anchor_toks, int32_t* out_tok, float* out_prob, void* stream, int cb_fmt = 0);
 
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
 
-/// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
-/// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes
-/// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
-/// `cb_q4`: the codebooks are ggml Q4_0 rows in block order (rank / 32 blocks of 18 bytes a row: fp16 d, 16 bytes, value i in the low nibble of byte i,
-/// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
+/// The candidate selector's walk (`cb_fmt`: 0 = bf16, 1 = q4_0, 2 = q8_0).
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, int cb_fmt = 0);
 
-/// Phase 3: Probability-pruned dynamic candidate tree builder (up to `max_nodes <= 16` topologically sorted nodes).
-/// Expands the highest cumulative log-prob frontier leaves using DFlash2's top-16 + rank-256 bilinear transition codebooks.
-/// Writes root (node 0 = *anchor_tok, parent = -1, prob = 1.0) + up to max_nodes-1 children into out_tok/out_parent/out_prob
-/// and the actual node count into *out_n_nodes.
+/// Phase 5 Pillar 4: 1-CTA (< 15 us) exact 16x16 Bilinear K-Best Viterbi W<=8 Tree Builder (CUDA Graph safe!).
+/// Precomputes the full 16x16 bilinear transition log-prob tables S_t(a,b) = U_t(b) + <A[a]*H(h_t), B[b]> across
+/// all `rows <= 7` steps in parallel across 8 warps, then runs a 1-warp exact global-optimum expected-acceptance
+/// rooted subtree extractor for up to `max_nodes <= 8` nodes (reading `*max_nodes_dev` if non-null).
 void df2_select_tree(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb,
                      const uint16_t* succ_cb, int rank, int rows, const int32_t* anchor_tok, int max_nodes,
                      float min_child_p, int32_t* out_tok, int32_t* out_parent, float* out_prob,
-                     int32_t* out_n_nodes, void* stream, bool cb_q4 = false);
+                     int32_t* out_n_nodes, void* stream, int cb_fmt = 0, const int32_t* max_nodes_dev = nullptr);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows

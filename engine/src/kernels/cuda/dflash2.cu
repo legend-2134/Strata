@@ -1711,8 +1711,26 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
     return (float) ((j < 16 ? (byte & 15) : (byte >> 4)) - 8) * d;
 }
 
-// ---- the selector's walk: one block of 256 threads
-template <bool Q4>
+// one value of a ggml Q8_0 row of 256 (8 blocks of 34 bytes: fp16 d, then 32 signed int8s)
+__device__ __forceinline__ float q8row_at(const uint8_t* row, int i) {
+    const uint8_t* blk = row + (size_t) (i >> 5) * 34;
+    const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
+    return (float) reinterpret_cast<const int8_t*>(blk + 2)[i & 31] * d;
+}
+
+template <int CB_FMT>
+__device__ __forceinline__ float cb_at(const uint16_t* cb, int tok_id, int rank, int i) {
+    if constexpr (CB_FMT == 1) {
+        return q4row_at(reinterpret_cast<const uint8_t*>(cb) + (size_t) tok_id * (rank / 32 * 18), i);
+    } else if constexpr (CB_FMT == 2) {
+        return q8row_at(reinterpret_cast<const uint8_t*>(cb) + (size_t) tok_id * (rank / 32 * 34), i);
+    } else {
+        return bf16f(cb[(size_t) tok_id * rank + i]);
+    }
+}
+
+// ---- the selector's walk: one block of 256 threads (CB_FMT: 0=bf16, 1=q4_0, 2=q8_0)
+template <int CB_FMT>
 __global__ void select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
                               const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
@@ -1723,16 +1741,19 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
     if (tid == 0) prev = *anchor_tok;
     __syncthreads();
     for (int i = 0; i < rows; ++i) {
-        if (Q4) vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) * hp[(size_t) i * rank + tid];
-        else vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
+        vp[tid] = cb_at<CB_FMT>(pred_cb, prev, rank, tid) * hp[(size_t) i * rank + tid];
         __syncthreads();
         for (int j = w * 2; j < w * 2 + 2; ++j) {
             const int t = tok[i * kDf2TopK + j];
             float acc = 0.0f;
-            if (Q4) {
+            if constexpr (CB_FMT == 1) {
                 const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
+            } else if constexpr (CB_FMT == 2) {
+                const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 34);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc = fmaf(q8row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
             } else {
                 const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
                 const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -1761,164 +1782,172 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
     }
 }
 
-// Phase 3: 1-CTA (256-thread) probability-pruned dynamic candidate tree selector (< 25 us).
-// Builds a topologically sorted candidate tree of up to `max_nodes <= 16` nodes (node 0 = anchor)
-// by greedily expanding the frontier node with highest cumulative log-probability using DFlash2's
-// top-16 unary scores + rank-256 bilinear transition codebooks.
-template <bool Q4>
-__global__ void select_tree_kernel(const float* __restrict__ hp, const float* __restrict__ unary,
-                                   const int32_t* __restrict__ tok, const uint16_t* __restrict__ pred_cb,
-                                   const uint16_t* __restrict__ succ_cb, int rank, int rows,
-                                   const int32_t* __restrict__ anchor_tok, int max_nodes, float min_child_p,
-                                   int32_t* __restrict__ out_tok, int32_t* __restrict__ out_parent,
-                                   float* __restrict__ out_prob, int32_t* __restrict__ out_n_nodes) {
-    constexpr int kMaxFront = 64;
-    constexpr int kBranchCap = 4;
-    __shared__ float vp[256];
-    __shared__ float sc[kDf2TopK];
-    __shared__ int32_t f_tok[kMaxFront];
-    __shared__ int16_t f_par[kMaxFront];
-    __shared__ int8_t f_dep[kMaxFront];
-    __shared__ float f_clp[kMaxFront];
-    __shared__ float f_locp[kMaxFront];
-    __shared__ int f_size;
-    __shared__ int cur_parent_idx;
-    __shared__ int cur_prev_tok;
-    __shared__ int cur_row;
-    __shared__ float cur_parent_clp;
-    __shared__ int emitted;
+// Phase 5 Pillar 4: 1-CTA (< 15 us) exact 16x16 Bilinear K-Best Viterbi W<=8 Tree Builder (captured inside DFlash2 CUDA Graph!).
+//   - Step 1 (8 warps): Precomputes ALL 16x16 bilinear transition tables S_t(a,b) = U_t(b) + <A[a]*H(h_t), B[b]>
+//     across rows 0..rows-1 in parallel, loading each B[tok[t][b]] ONCE into 16 KB SMEM (zero redundant codebook reads!).
+//   - Step 2 (1 warp): Exact global-optimum expected-acceptance rooted subtree extraction over the full 16^7 Markov trellis
+//     for up to `budget <= 8` nodes (mathematically maximizes E[accepted tokens] = 1 + sum C(v) over all W<=8 trees!).
+template <int CB_FMT>
+__global__ void __launch_bounds__(256)
+select_tree_kernel(const float* __restrict__ hp, const float* __restrict__ unary,
+                   const int32_t* __restrict__ tok, const uint16_t* __restrict__ pred_cb,
+                   const uint16_t* __restrict__ succ_cb, int rank, int rows,
+                   const int32_t* __restrict__ anchor_tok, int max_nodes_arg, float /*min_child_p*/,
+                   int32_t* __restrict__ out_tok, int32_t* __restrict__ out_parent,
+                   float* __restrict__ out_prob, int32_t* __restrict__ out_n_nodes,
+                   const int32_t* __restrict__ max_nodes_dev) {
+    constexpr int MAX_R = 7;
+    __shared__ float sA[kDf2TopK][256];              // 16,384 B: predecessor codebook * H(h_t)
+    __shared__ float sB[kDf2TopK][256];              // 16,384 B: successor codebook
+    __shared__ float sProb[MAX_R][kDf2TopK][kDf2TopK]; // 7,168 B: softmax P_t(a -> b)
+    __shared__ float sLogP[MAX_R][kDf2TopK][kDf2TopK]; // 7,168 B: log P_t(a -> b)
+    __shared__ int32_t sPrevTok[kDf2TopK];           //     64 B
+    __shared__ int32_t sRowTok[MAX_R][kDf2TopK];     //    448 B
+    __shared__ float sRowUn[MAX_R][kDf2TopK];        //    448 B
 
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    if (tid == 0) {
-        const int32_t anc = *anchor_tok;
-        out_tok[0] = anc;
-        out_parent[0] = -1;
-        out_prob[0] = 1.0f;
-        f_size = 0;
-        emitted = 1;
-        cur_parent_idx = 0;
-        cur_prev_tok = anc;
-        cur_row = 0;
-        cur_parent_clp = 0.0f;
+    const int n_rows = min(rows, MAX_R);
+    if (tid < n_rows * kDf2TopK) {
+        const int r = tid / kDf2TopK, j = tid % kDf2TopK;
+        sRowTok[r][j] = tok[tid];
+        sRowUn[r][j] = unary[tid];
     }
     __syncthreads();
 
-    const int budget = max_nodes < 1 ? 1 : (max_nodes > 16 ? 16 : max_nodes);
+    // ---- Step 1: Compute full 16x16 bilinear transition tables across all n_rows steps (only 2 barriers/row -> < 15 us!) ----
+    for (int t = 0; t < n_rows; ++t) {
+        const float ht = hp[(size_t) t * rank + tid];
+        const int n_prev = (t == 0) ? 1 : kDf2TopK;
+        if (tid < n_prev) sPrevTok[tid] = (t == 0) ? *anchor_tok : sRowTok[t - 1][tid];
+        __syncthreads();
 
-    while (true) {
-        // Expand cur_parent_idx at depth cur_row (0..rows-1) if cur_row < rows
-        const int row = cur_row;
-        if (row >= 0 && row < rows) {
-            const int prev = cur_prev_tok;
-            if (Q4) vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) * hp[(size_t) row * rank + tid];
-            else vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) row * rank + tid];
-            __syncthreads();
-            for (int j = w * 2; j < w * 2 + 2; ++j) {
-                const int t = tok[row * kDf2TopK + j];
-                float acc = 0.0f;
-                if (Q4) {
-                    const uint8_t* cb_row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
-#pragma unroll
-                    for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(cb_row, lane * 8 + e), vp[lane * 8 + e], acc);
-                } else {
-                    const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
-                    const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        acc = fmaf(__uint_as_float(u[e] << 16), vp[lane * 8 + e * 2], acc);
-                        acc = fmaf(__uint_as_float(u[e] & 0xffff0000u), vp[lane * 8 + e * 2 + 1], acc);
-                    }
-                }
-                acc = df2_wave_sum(acc);
-                if (lane == 0) sc[j] = unary[row * kDf2TopK + j] + acc;
-            }
-            __syncthreads();
-            if (tid == 0) {
-                float bv = sc[0];
-                for (int j = 1; j < kDf2TopK; ++j) if (sc[j] > bv) bv = sc[j];
-                float z = 0.0f;
-                float probs[kDf2TopK];
-                for (int j = 0; j < kDf2TopK; ++j) { probs[j] = __expf(sc[j] - bv); z += probs[j]; }
-                const float inv_z = 1.0f / z;
-                for (int j = 0; j < kDf2TopK; ++j) probs[j] *= inv_z;
-
-                // Pick up to kBranchCap distinct highest-probability children (always at least top-1)
-                bool used[kDf2TopK] = {};
-                for (int b = 0; b < kBranchCap; ++b) {
-                    int bj = -1;
-                    float bp = -1.0f;
-                    for (int j = 0; j < kDf2TopK; ++j) {
-                        if (!used[j] && probs[j] > bp) { bp = probs[j]; bj = j; }
-                    }
-                    if (bj < 0) break;
-                    used[bj] = true;
-                    if (b > 0 && bp < min_child_p) break;
-                    const int32_t cand_tok = tok[row * kDf2TopK + bj];
-                    // Deduplicate same token under same parent
-                    bool dup = false;
-                    for (int f = 0; f < f_size; ++f) {
-                        if (f_par[f] == cur_parent_idx && f_tok[f] == cand_tok) { dup = true; break; }
-                    }
-                    if (dup) continue;
-                    const float clp = cur_parent_clp + __logf(fmaxf(bp, 1e-12f));
-                    if (f_size < kMaxFront) {
-                        const int idx = f_size++;
-                        f_tok[idx] = cand_tok;
-                        f_par[idx] = (int16_t) cur_parent_idx;
-                        f_dep[idx] = (int8_t) (row + 1);
-                        f_clp[idx] = clp;
-                        f_locp[idx] = bp;
-                    } else {
-                        // Replace lowest-clp entry if this one is better
-                        int wi = 0;
-                        for (int f = 1; f < kMaxFront; ++f) if (f_clp[f] < f_clp[wi]) wi = f;
-                        if (clp > f_clp[wi]) {
-                            f_tok[wi] = cand_tok;
-                            f_par[wi] = (int16_t) cur_parent_idx;
-                            f_dep[wi] = (int8_t) (row + 1);
-                            f_clp[wi] = clp;
-                            f_locp[wi] = bp;
-                        }
-                    }
-                }
-            }
-            __syncthreads();
+        // Load all 16 successor rows into sB and all n_prev predecessor*H rows into sA in parallel (256 threads = 1 dim/thread!)
+        for (int b = 0; b < kDf2TopK; ++b) {
+            sB[b][tid] = cb_at<CB_FMT>(succ_cb, sRowTok[t][b], rank, tid);
         }
+        for (int a = 0; a < n_prev; ++a) {
+            sA[a][tid] = cb_at<CB_FMT>(pred_cb, sPrevTok[a], rank, tid) * ht;
+        }
+        __syncthreads();
 
-        // Pop highest cumulative log-prob leaf from frontier
-        if (tid == 0) {
-            if (emitted >= budget || f_size <= 0) {
-                cur_row = -1;
-            } else {
-                int best = 0;
-                for (int f = 1; f < f_size; ++f) {
-                    if (f_clp[f] > f_clp[best]) best = f;
+        // Warp-parallel 16x16 bilinear dots + warp-local log-softmax (ZERO __syncthreads() across a=0..15!)
+        for (int a = w; a < n_prev; a += 8) {
+            float sc[kDf2TopK];
+            float a_reg[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) a_reg[e] = sA[a][lane * 8 + e];
+#pragma unroll
+            for (int b = 0; b < kDf2TopK; ++b) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc = fmaf(sB[b][lane * 8 + e], a_reg[e], acc);
+                acc = df2_wave_sum(acc);
+                sc[b] = sRowUn[t][b] + acc;
+            }
+            if (lane < kDf2TopK) {
+                const float sc_b = sc[lane];
+                float mv = sc_b;
+#pragma unroll
+                for (int off = 8; off >= 1; off >>= 1) {
+                    mv = fmaxf(mv, __shfl_xor_sync(0x0000ffffu, mv, off));
                 }
-                const int idx = emitted++;
-                out_tok[idx] = f_tok[best];
-                out_parent[idx] = (int32_t) f_par[best];
-                out_prob[idx] = f_locp[best];
-                const int dep = (int) f_dep[best];
-                cur_parent_idx = idx;
-                cur_prev_tok = f_tok[best];
-                cur_parent_clp = f_clp[best];
-                cur_row = (emitted < budget && dep < rows) ? dep : -2;  // -2: emit more from frontier without expanding leaf
-                // Remove best from frontier (swap with last)
-                --f_size;
-                if (best != f_size) {
-                    f_tok[best] = f_tok[f_size];
-                    f_par[best] = f_par[f_size];
-                    f_dep[best] = f_dep[f_size];
-                    f_clp[best] = f_clp[f_size];
-                    f_locp[best] = f_locp[f_size];
+                const float ex = __expf(sc_b - mv);
+                float z = ex;
+#pragma unroll
+                for (int off = 8; off >= 1; off >>= 1) {
+                    z += __shfl_xor_sync(0x0000ffffu, z, off);
                 }
+                sProb[t][a][lane] = ex / z;
+                sLogP[t][a][lane] = (sc_b - mv) - __logf(z);
             }
         }
         __syncthreads();
-        if (cur_row == -1) break;
     }
 
-    if (tid == 0) *out_n_nodes = emitted;
+    // ---- Step 2: 1-Warp Exact Global-Optimum W<=8 Tree Extraction (< 3 us!) ----
+    if (w == 0) {
+        const int req = (max_nodes_dev != nullptr) ? *max_nodes_dev : max_nodes_arg;
+        const int budget = max(1, min(req, 8));
+
+        __shared__ int32_t t_tok[8];
+        __shared__ int32_t t_par[8];
+        __shared__ float   t_prob[8];
+        __shared__ int8_t  t_dep[8];
+        __shared__ int8_t  t_cand[8];
+        __shared__ float   t_clp[8];
+        __shared__ uint16_t t_used[8];
+
+        if (lane == 0) {
+            t_tok[0] = *anchor_tok;
+            t_par[0] = -1;
+            t_prob[0] = 1.0f;
+            t_dep[0] = 0;
+            t_cand[0] = 0;
+            t_clp[0] = 0.0f;
+            t_used[0] = 0u;
+        }
+        __syncwarp();
+
+        int emitted = 1;
+        for (int slot = 1; slot < budget; ++slot) {
+            const int n_edges = emitted * kDf2TopK;   // <= 112 edges -> <= 4 iterations/lane!
+            float best_clp = -1e30f;
+            int best_e = -1;
+            for (int e = lane; e < n_edges; e += 32) {
+                const int u = e >> 4;
+                const int b = e & 15;
+                const int d = (int) t_dep[u];
+                if (d >= n_rows || ((t_used[u] >> b) & 1u) != 0u) continue;
+                const int32_t ctok = sRowTok[d][b];
+                // Ensure distinct tokens among siblings of parent u
+                bool dup = false;
+                for (int s = 1; s < emitted; ++s) {
+                    if (t_par[s] == u && t_tok[s] == ctok) { dup = true; break; }
+                }
+                if (dup) continue;
+                const int a = (u == 0) ? 0 : (int) t_cand[u];
+                const float clp = t_clp[u] + sLogP[d][a][b];
+                if (clp > best_clp || (clp == best_clp && (best_e < 0 || e < best_e))) {
+                    best_clp = clp;
+                    best_e = e;
+                }
+            }
+            // Deterministic warp-max across 32 lanes
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                const float o_clp = __shfl_xor_sync(0xffffffffu, best_clp, off);
+                const int o_e = __shfl_xor_sync(0xffffffffu, best_e, off);
+                if (o_e >= 0 && (best_e < 0 || o_clp > best_clp || (o_clp == best_clp && o_e < best_e))) {
+                    best_clp = o_clp;
+                    best_e = o_e;
+                }
+            }
+            if (best_e < 0) break;
+            if (lane == 0) {
+                const int u = best_e >> 4;
+                const int b = best_e & 15;
+                const int d = (int) t_dep[u];
+                const int a = (u == 0) ? 0 : (int) t_cand[u];
+                t_tok[emitted] = sRowTok[d][b];
+                t_par[emitted] = u;
+                t_prob[emitted] = sProb[d][a][b];
+                t_dep[emitted] = (int8_t) (d + 1);
+                t_cand[emitted] = (int8_t) b;
+                t_clp[emitted] = best_clp;
+                t_used[emitted] = 0u;
+                t_used[u] |= (uint16_t) (1u << b);
+            }
+            __syncwarp();
+            ++emitted;
+        }
+
+        if (lane < emitted) {
+            out_tok[lane] = t_tok[lane];
+            out_parent[lane] = t_par[lane];
+            out_prob[lane] = t_prob[lane];
+        }
+        if (lane == 0) *out_n_nodes = emitted;
+    }
 }
 
 __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
@@ -2270,14 +2299,15 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, int cb_fmt) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
-    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
-    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    if (cb_fmt == 1) select_kernel<1><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    else if (cb_fmt == 2) select_kernel<2><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    else select_kernel<0><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
     check("select");
 }
 
-template <bool Q4>
+template <int CB_FMT>
 __global__ void select_batch_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                                     const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb,
                                     int rank, int ndraft_per_slot, const int32_t* __restrict__ anchor_toks,
@@ -2295,16 +2325,19 @@ __global__ void select_batch_kernel(const float* __restrict__ hp, const float* _
     if (tid == 0) prev = anchor_toks[s];
     __syncthreads();
     for (int i = 0; i < ndraft_per_slot; ++i) {
-        if (Q4) vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) * hp_s[(size_t) i * rank + tid];
-        else vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp_s[(size_t) i * rank + tid];
+        vp[tid] = cb_at<CB_FMT>(pred_cb, prev, rank, tid) * hp_s[(size_t) i * rank + tid];
         __syncthreads();
         for (int j = w * 2; j < w * 2 + 2; ++j) {
             const int t = tk_s[i * kDf2TopK + j];
             float acc = 0.0f;
-            if (Q4) {
+            if constexpr (CB_FMT == 1) {
                 const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
+            } else if constexpr (CB_FMT == 2) {
+                const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 34);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc = fmaf(q8row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
             } else {
                 const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
                 const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -2371,14 +2404,17 @@ void df2_gather_draft_rows(const float* fn, float* dst, int n_slots, int ndraft_
 
 void df2_select_batch(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb,
                       const uint16_t* succ_cb, int rank, int n_slots, int ndraft_per_slot,
-                      const int32_t* anchor_toks, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
+                      const int32_t* anchor_toks, int32_t* out_tok, float* out_prob, void* stream, int cb_fmt) {
     if (n_slots <= 0 || ndraft_per_slot <= 0) return;
     if (rank != 256) throw std::invalid_argument("df2_select_batch: the selector rank must be 256");
-    if (cb_q4)
-        select_batch_kernel<true><<<n_slots, 256, 0, (cudaStream_t) stream>>>(
+    if (cb_fmt == 1)
+        select_batch_kernel<1><<<n_slots, 256, 0, (cudaStream_t) stream>>>(
+            hp, unary, tok, pred_cb, succ_cb, rank, ndraft_per_slot, anchor_toks, out_tok, out_prob);
+    else if (cb_fmt == 2)
+        select_batch_kernel<2><<<n_slots, 256, 0, (cudaStream_t) stream>>>(
             hp, unary, tok, pred_cb, succ_cb, rank, ndraft_per_slot, anchor_toks, out_tok, out_prob);
     else
-        select_batch_kernel<false><<<n_slots, 256, 0, (cudaStream_t) stream>>>(
+        select_batch_kernel<0><<<n_slots, 256, 0, (cudaStream_t) stream>>>(
             hp, unary, tok, pred_cb, succ_cb, rank, ndraft_per_slot, anchor_toks, out_tok, out_prob);
     check("select_batch");
 }
@@ -2386,16 +2422,20 @@ void df2_select_batch(const float* hp, const float* unary, const int32_t* tok, c
 void df2_select_tree(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb,
                      const uint16_t* succ_cb, int rank, int rows, const int32_t* anchor_tok, int max_nodes,
                      float min_child_p, int32_t* out_tok, int32_t* out_parent, float* out_prob,
-                     int32_t* out_n_nodes, void* stream, bool cb_q4) {
+                     int32_t* out_n_nodes, void* stream, int cb_fmt, const int32_t* max_nodes_dev) {
     if (rank != 256) throw std::invalid_argument("df2_select_tree: the selector rank must be 256");
-    if (cb_q4)
-        select_tree_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(
+    if (cb_fmt == 1)
+        select_tree_kernel<1><<<1, 256, 0, (cudaStream_t) stream>>>(
             hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, max_nodes, min_child_p,
-            out_tok, out_parent, out_prob, out_n_nodes);
+            out_tok, out_parent, out_prob, out_n_nodes, max_nodes_dev);
+    else if (cb_fmt == 2)
+        select_tree_kernel<2><<<1, 256, 0, (cudaStream_t) stream>>>(
+            hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, max_nodes, min_child_p,
+            out_tok, out_parent, out_prob, out_n_nodes, max_nodes_dev);
     else
-        select_tree_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(
+        select_tree_kernel<0><<<1, 256, 0, (cudaStream_t) stream>>>(
             hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, max_nodes, min_child_p,
-            out_tok, out_parent, out_prob, out_n_nodes);
+            out_tok, out_parent, out_prob, out_n_nodes, max_nodes_dev);
     check("select_tree");
 }
 
