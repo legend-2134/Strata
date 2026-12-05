@@ -197,8 +197,15 @@ __global__ void append_groups(const float* __restrict__ raw, const int32_t* __re
     const int f = G.first[i];
     const int cnt = G.count[i];
     if (cnt <= 0) return;
-    append_body<TAB>(raw + (long long) f * D, pos_dev + (long long) f * pos_stride, pos_stride, cnt, pos_base, gamma,
-                     epsilon, G.tail[i], G.dead[i], G.pooled[i], G.pooled_fp8[i], G.pooled_scale[i], G.block_pos[i],
+    float* tail = G.tail[i];
+    if (G.tail_src[i] != nullptr) {
+        for (int j = threadIdx.x; j < (R - 1) * D; j += blockDim.x) tail[j] = G.tail_src[i][j];
+        __syncthreads();
+    }
+    const int32_t* pdev = G.pos_ptr[i] != nullptr ? G.pos_ptr[i] : (pos_dev + (long long) f * pos_stride);
+    const int pstr = G.pos_ptr[i] != nullptr ? 1 : pos_stride;
+    append_body<TAB>(raw + (long long) f * D, pdev, pstr, cnt, pos_base, gamma,
+                     epsilon, tail, G.dead[i], G.pooled[i], G.pooled_fp8[i], G.pooled_scale[i], G.block_pos[i],
                      max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 }
 template <bool TAB>

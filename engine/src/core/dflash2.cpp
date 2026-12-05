@@ -1345,14 +1345,26 @@ struct Dflash2Drafter::BatchWork {
     float *logits = nullptr, *topval = nullptr, *hsel = nullptr;
     int32_t* toptok = nullptr;
     uint32_t* topscratch = nullptr;
+    float* part_batch = nullptr;                       // [kMaxSlots][kDf2MaxChunks][n_grp][32][130] (~8.1 MiB)
+    kernels::Df2RingBatch* h_rings = nullptr;          // [8] pinned host per-layer ring pointer tables
+    kernels::Df2RingBatch* d_rings = nullptr;          // [8] device per-layer ring pointer tables
+    cudaGraphExec_t body_graph[kMaxSlots + 1][8] = {}; // [A in 1..8][nd in 1..7] static 5-layer + head + selector graph
+    cudaGraphExec_t ctx_graph[3] = {};                 // [0]=8, [1]=16, [2]=32 static context update graph
 };
 
 void Dflash2Drafter::free_batch_work() {
     if (!batch_work_) return;
     auto* bw = batch_work_;
     batch_work_ = nullptr;
+    for (int a = 0; a <= BatchWork::kMaxSlots; ++a)
+        for (int nd = 0; nd < 8; ++nd)
+            if (bw->body_graph[a][nd]) cudaGraphExecDestroy(bw->body_graph[a][nd]);
+    for (int c = 0; c < 3; ++c)
+        if (bw->ctx_graph[c]) cudaGraphExecDestroy(bw->ctx_graph[c]);
     auto fr = [](void* p) { if (p) cudaFree(p); };
     fr(bw->taps); fr(bw->d_meta); fr(bw->out_tok); fr(bw->out_prob);
+    fr(bw->part_batch); fr(bw->d_rings);
+    if (bw->h_rings) cudaFreeHost(bw->h_rings);
     if (bw->h_meta) cudaFreeHost(bw->h_meta);
     if (bw->h_out_tok) cudaFreeHost(bw->h_out_tok);
     if (bw->h_out_prob) cudaFreeHost(bw->h_out_prob);
@@ -1400,7 +1412,10 @@ bool Dflash2Drafter::ensure_batch_work(std::string& err) {
               dev(&bw->mlp, R * N_) && dev(&bw->fn, R * N_) && dev(&bw->fn_sel, D * N_) &&
               dev(&bw->logits, D * (size_t) std::max<int64_t>(n_dvocab_, 1)) &&
               dev(&bw->topval, D * 16) && dev(&bw->toptok, D * 16) && dev(&bw->hsel, D * rank_) &&
-              dev(&bw->topscratch, D * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
+              dev(&bw->topscratch, D * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2) &&
+              dev(&bw->part_batch, (size_t) BatchWork::kMaxSlots * (size_t) kernels::kDf2MaxChunks * (size_t) (NH_ / 4) * 32u * 130u) &&
+              dev(&bw->d_rings, 8) &&
+              cudaHostAlloc((void**) &bw->h_rings, 8 * sizeof(kernels::Df2RingBatch), cudaHostAllocDefault) == cudaSuccess;
     if (ok && log_on_) {
         ok = cudaHostAlloc((void**) &bw->h_logq, C * N_, cudaHostAllocDefault) == cudaSuccess &&
              cudaHostAlloc((void**) &bw->h_logd, C * (N_ / 32) * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
@@ -1478,6 +1493,20 @@ bool Dflash2Drafter::draft_batch(const BatchDraftReq* reqs, int n_reqs, int ndra
         err = "dflash2: draft_batch meta upload failed";
         return false;
     }
+    for (int l = 0; l < L_; ++l) {
+        kernels::Df2RingBatch& rb = bw->h_rings[l];
+        rb = kernels::Df2RingBatch{};
+        for (int a = 0; a < A; ++a) {
+            rb.kring[a] = reqs[a].slot->kring_[l];
+            rb.vring[a] = reqs[a].slot->vring_[l];
+            rb.tag[a] = reqs[a].slot->tag_;
+            rb.epoch[a] = reqs[a].slot->epoch_;
+        }
+    }
+    if (cudaMemcpyAsync(bw->d_rings, bw->h_rings, (size_t) L_ * sizeof(kernels::Df2RingBatch), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        err = "dflash2: draft_batch ring table upload failed";
+        return false;
+    }
     const int32_t* d_ctx_pos = bw->d_meta + 0;
     const int32_t* d_ctx_slot = bw->d_meta + 64;
     const int32_t* d_blk_pos = bw->d_meta + 128;
@@ -1487,35 +1516,21 @@ bool Dflash2Drafter::draft_batch(const BatchDraftReq* reqs, int n_reqs, int ndra
     const int32_t* d_epochs = bw->d_meta + 272;
 
     using namespace kernels;
-    try {
-        // 1. Batched context update across all A slots in ONE weight read!
-        if (total_ctx > 0) {
-            const int tap_n = (int) taps_.size() * N_;
-            df2_rope_table_inv(d_ctx_pos, total_ctx, rope_inv_, bw->rt_ctx, cs_);
-            df2_quant_rows(bw->taps, tap_n, total_ctx, bw->xqc, bw->xdc, cs_);
-            gemm({"fc.weight"}, {bw->fcy}, total_ctx, cs_, bw->xqc, bw->xdc);
-            df2_rms_quant(bw->fcy, f32("hidden_norm.weight"), nullptr, total_ctx, N_, eps_, bw->xqc, bw->xdc, cs_);
-            if (log_on_ && bw->h_logq && bw->h_logd) {
-                cudaMemcpyAsync(bw->h_logq, bw->xqc, (size_t) total_ctx * N_, cudaMemcpyDeviceToHost, cs_);
-                cudaMemcpyAsync(bw->h_logd, bw->xdc, (size_t) total_ctx * (N_ / 32) * sizeof(float), cudaMemcpyDeviceToHost, cs_);
-            }
-            for (int l = 0; l < L_; ++l) {
-                const std::string p = "layers." + std::to_string(l) + ".";
-                const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
-                gemm({kp.c_str(), vp.c_str()}, {bw->kc, bw->vc}, total_ctx, cs_, bw->xqc, bw->xdc);
-                Df2RingBatch rb{};
-                for (int a = 0; a < A; ++a) {
-                    rb.kring[a] = reqs[a].slot->kring_[l];
-                    rb.vring[a] = reqs[a].slot->vring_[l];
-                    rb.tag[a] = reqs[a].slot->tag_;
-                    rb.epoch[a] = reqs[a].slot->epoch_;
-                }
-                df2_kv_ring_batch(bw->kc, bw->vc, f32(p + "self_attn.k_norm.weight"), d_ctx_pos, d_ctx_slot,
-                                  bw->rt_ctx, rb, kRing, total_ctx, NKV_, eps_, cs_);
-            }
+    auto record_ctx_ops = [&](int ctx_rows) {
+        const int tap_n = (int) taps_.size() * N_;
+        df2_rope_table_inv(d_ctx_pos, ctx_rows, rope_inv_, bw->rt_ctx, cs_);
+        df2_quant_rows(bw->taps, tap_n, ctx_rows, bw->xqc, bw->xdc, cs_);
+        gemm({"fc.weight"}, {bw->fcy}, ctx_rows, cs_, bw->xqc, bw->xdc);
+        df2_rms_quant(bw->fcy, f32("hidden_norm.weight"), nullptr, ctx_rows, N_, eps_, bw->xqc, bw->xdc, cs_);
+        for (int l = 0; l < L_; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
+            gemm({kp.c_str(), vp.c_str()}, {bw->kc, bw->vc}, ctx_rows, cs_, bw->xqc, bw->xdc);
+            df2_kv_ring_batch_dev(bw->kc, bw->vc, f32(p + "self_attn.k_norm.weight"), d_ctx_pos, d_ctx_slot,
+                                  bw->rt_ctx, bw->d_rings + l, kRing, ctx_rows, NKV_, eps_, cs_);
         }
-
-        // 2. Batched 5-layer Tensor-Core draft block across all A*8 <= 64 rows in ONE weight read!
+    };
+    auto record_body_ops = [&]() {
         df2_rope_table_inv(d_blk_pos, B_tot, rope_inv_, bw->rt_blk, cs_);
         embed_(d_blk_toks, B_tot, bw->h, cs_);
         df2_rms_quant(bw->h, f32("layers.0.input_layernorm.weight"), bw->xn, B_tot, N_, eps_, bw->xqp, bw->xdp, cs_);
@@ -1534,14 +1549,8 @@ bool Dflash2Drafter::draft_batch(const BatchDraftReq* reqs, int n_reqs, int ndra
             gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {bw->q, bw->k, bw->v}, B_tot, cs_, bw->xqp, bw->xdp);
             df2_norm_rope_qk(bw->q, bw->k, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
                              bw->rt_blk, bw->qn, bw->kblk, B_tot, NH_, NKV_, eps_, cs_);
-            for (int a = 0; a < A; ++a) {
-                const auto* sl = reqs[a].slot;
-                df2_attention(bw->qn + (size_t) a * kRows * NH_ * HD_, sl->kring_[l], sl->vring_[l],
-                              bw->kblk + (size_t) a * kRows * NKV_ * HD_, bw->v + (size_t) a * kRows * NKV_ * HD_,
-                              d_anc_pos + a, kRing, window_, part_,
-                              bw->xqp + (size_t) a * kRows * NH_ * HD_, bw->xdp + (size_t) a * kRows * (NH_ * HD_ / 32),
-                              cs_, sl->tag_, d_epochs + a, NH_, NKV_);
-            }
+            df2_attention_batch(bw->qn, bw->d_rings + l, bw->kblk, bw->v, d_anc_pos, d_epochs,
+                                A, kRing, window_, bw->part_batch, bw->xqp, bw->xdp, cs_, NH_, NKV_);
             gemm({op.c_str()}, {bw->o}, B_tot, cs_, bw->xqp, bw->xdp);
             df2_conv_rms_quant(bw->o, bw->dyn + dyn_half, dyn_stride, base_a + 2 * N_, bw->h,
                                f32(p + "post_attention_layernorm.weight"), bw->xn, B_tot, N_, group_, eps_, bw->xqp, bw->xdp, cs_);
@@ -1554,8 +1563,6 @@ bool Dflash2Drafter::draft_batch(const BatchDraftReq* reqs, int n_reqs, int ndra
             df2_conv_rms_quant(bw->mlp, bw->dyn + dyn_half, dyn_stride, base_m + 2 * N_, bw->h,
                                f32(next_gamma), l + 1 < L_ ? bw->xn : bw->fn, B_tot, N_, group_, eps_, bw->xqp, bw->xdp, cs_);
         }
-
-        // 3. Compact draft head + top-16 + selector over ONLY D_tot = A * nd rows (8 rows at A=8!)
         df2_gather_draft_rows(bw->fn, bw->fn_sel, A, nd, N_, cs_);
         df2_quant_rows(bw->fn_sel, N_, D_tot, bw->xqp, bw->xdp, cs_);
         gemm({"candidate_selector.hidden_projection.weight"}, {bw->hsel}, D_tot, cs_, bw->xqp, bw->xdp);
@@ -1580,6 +1587,61 @@ bool Dflash2Drafter::draft_batch(const BatchDraftReq* reqs, int n_reqs, int ndra
                          rank_, A, nd, d_anc_toks, bw->out_tok, bw->out_prob, cs_, pcb.dtype == "q4_0");
         cudaMemcpyAsync(bw->h_out_tok, bw->out_tok, (size_t) A * 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, cs_);
         cudaMemcpyAsync(bw->h_out_prob, bw->out_prob, (size_t) A * 8 * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+    };
+
+    static const bool batch_graph_on = [] {
+        const char* e = std::getenv("STRATA_BATCH_DF2_GRAPH");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    try {
+        // 1. Batched context update across all A slots in ONE weight read (graph-captured for <=32 ctx rows!)
+        if (total_ctx > 0) {
+            if (batch_graph_on && !log_on_ && total_ctx <= 32) {
+                const int cb = (total_ctx <= 8) ? 0 : (total_ctx <= 16 ? 1 : 2);
+                const int cap_c = (cb == 0) ? 8 : (cb == 1 ? 16 : 32);
+                if (total_ctx < cap_c) {
+                    for (int r = total_ctx; r < cap_c; ++r) { h_ctx_pos[r] = 0; h_ctx_slot[r] = -1; }
+                    cudaMemcpyAsync(bw->d_meta + total_ctx, h_ctx_pos + total_ctx, (size_t) (cap_c - total_ctx) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+                    cudaMemcpyAsync(bw->d_meta + 64 + total_ctx, h_ctx_slot + total_ctx, (size_t) (cap_c - total_ctx) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+                }
+                if (!bw->ctx_graph[cb]) {
+                    cudaGraph_t g = nullptr;
+                    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        record_ctx_ops(cap_c);
+                        if (cudaStreamEndCapture(cs_, &g) == cudaSuccess && g) {
+                            (void) cudaGraphInstantiate(&bw->ctx_graph[cb], g, nullptr, nullptr, 0);
+                            cudaGraphDestroy(g);
+                        }
+                    }
+                }
+                if (bw->ctx_graph[cb]) cudaGraphLaunch(bw->ctx_graph[cb], cs_);
+                else record_ctx_ops(total_ctx);
+            } else {
+                record_ctx_ops(total_ctx);
+                if (log_on_ && bw->h_logq && bw->h_logd) {
+                    cudaMemcpyAsync(bw->h_logq, bw->xqc, (size_t) total_ctx * N_, cudaMemcpyDeviceToHost, cs_);
+                    cudaMemcpyAsync(bw->h_logd, bw->xdc, (size_t) total_ctx * (N_ / 32) * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+                }
+            }
+        }
+
+        // 2+3. Batched 5-layer Tensor-Core draft block + compact head + top-16 + selector (graph-captured per (A, nd)!)
+        if (batch_graph_on && A <= BatchWork::kMaxSlots && nd < 8) {
+            if (!bw->body_graph[A][nd]) {
+                cudaGraph_t g = nullptr;
+                if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    record_body_ops();
+                    if (cudaStreamEndCapture(cs_, &g) == cudaSuccess && g) {
+                        (void) cudaGraphInstantiate(&bw->body_graph[A][nd], g, nullptr, nullptr, 0);
+                        cudaGraphDestroy(g);
+                    }
+                }
+            }
+            if (bw->body_graph[A][nd]) cudaGraphLaunch(bw->body_graph[A][nd], cs_);
+            else record_body_ops();
+        } else {
+            record_body_ops();
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;

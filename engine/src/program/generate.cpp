@@ -13007,6 +13007,10 @@ int main(int argc, char** argv) {
         if (use_df2) ver.set_taps(df2.tap_layers());
         if (batch_df2) ver.set_batch_taps(true);
 #endif
+        if (const char* dd = std::getenv("STRATA_DISTILL_DIR"); dd != nullptr && dd[0] != '\0') {
+            ver.set_taps({19, 23, 27, 31, 35});
+            ver.set_batch_taps(true);
+        }
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -23711,14 +23715,14 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
-        // Phase 3: Branch-safe dynamic candidate tree speculation (STRATA_TREE_SPEC=auto|8|12|16|0; default auto with --draft dflash2)
-        int tree_spec_cfg = -1;   // -1 = auto EMA, 0 = off, 8/12/16 = fixed budget
+        // Phase 3/3.5: Branch-safe dynamic candidate tree speculation (STRATA_TREE_SPEC=auto|4|8|12|16|0; default auto with --draft dflash2)
+        int tree_spec_cfg = -1;   // -1 = auto EMA, 0 = off, 4/8/12/16 = fixed budget
         if (const char* tse = std::getenv("STRATA_TREE_SPEC")) {
             if (std::strcmp(tse, "0") == 0 || std::strcmp(tse, "off") == 0 || std::strcmp(tse, "false") == 0) tree_spec_cfg = 0;
             else if (std::strcmp(tse, "auto") == 0) tree_spec_cfg = -1;
             else {
                 const int v = std::atoi(tse);
-                tree_spec_cfg = (v >= 16) ? 16 : (v >= 12 ? 12 : (v >= 8 ? 8 : 0));
+                tree_spec_cfg = (v >= 16) ? 16 : (v >= 12 ? 12 : (v >= 8 ? 8 : (v >= 4 ? 4 : 0)));
             }
         }
         const bool tree_spec_want = use_df2 && tree_spec_cfg != 0 && o.spec >= 8 &&
@@ -24231,9 +24235,9 @@ int main(int argc, char** argv) {
             std::vector<float> logits_row;
             if (!greedy_mode) logits_row.resize((size_t) ver.vocab());
 
-            // Rolling alpha_ema controller (hysteresis over W in {1, 8, 12, 16} + 32-token periodic probe when at W=1)
+            // Rolling alpha_ema controller (hysteresis over W in {1, 4, 8, 12, 16} + 32-token periodic probe when at W=1)
             double alpha_ema = 1.6;
-            int cur_W = (tree_spec_cfg > 0) ? tree_spec_cfg : 12;
+            int cur_W = (tree_spec_cfg > 0) ? tree_spec_cfg : 8;
             int throttle_toks = 0;
             int64_t sibling_accepts = 0;
             int64_t bucket_rounds[17] = {};
@@ -24245,18 +24249,19 @@ int main(int argc, char** argv) {
                 if (tree_spec_cfg > 0) return tree_spec_cfg;
                 if (cur_W == 1 && !was_probe) {
                     throttle_toks += 1;
-                    if (throttle_toks >= 32) { throttle_toks = 0; return 8; }   // 32-token recovery probe
+                    if (throttle_toks >= 16) { throttle_toks = 0; return 4; }   // 16-token recovery probe at cheap W=4
                     return 1;
                 }
                 alpha_ema = 0.85 * alpha_ema + 0.15 * (double) accepted_drafts;
                 if (was_probe) {
-                    if (accepted_drafts >= 1) { alpha_ema = std::max(alpha_ema, 0.90); return 8; }
+                    if (accepted_drafts >= 1) { alpha_ema = std::max(alpha_ema, 0.70); return 4; }
                     throttle_toks = 0;
                     return 1;
                 }
-                if (alpha_ema >= 3.00) return 16;
+                if (alpha_ema >= 3.20) return 16;
                 if (alpha_ema >= 2.20) return 12;
-                if (alpha_ema >= 0.65) return 8;
+                if (alpha_ema >= 1.45) return 8;
+                if (alpha_ema >= 0.45) return 4;
                 throttle_toks = 0;
                 return 1;
             };
@@ -24327,13 +24332,13 @@ int main(int argc, char** argv) {
                     n_keep = 1;
                     round_W = 1;
                 } else {
-                    // Static CUDA Graph tree verify (B in {8, 12, 16})
+                    // Static CUDA Graph tree verify (B in {4, 8, 12, 16})
                     const int use_n = std::min(tree_n, kMaxTree);
                     if (!ver.run_tree(use_n, tree_tok, tree_par, p, &drive_pool_multi, &drive, outv.data(), err)) {
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                         return 1;
                     }
-                    round_W = (use_n <= 8) ? 8 : (use_n <= 12 ? 12 : 16);
+                    round_W = (use_n <= 4) ? 4 : (use_n <= 8 ? 8 : (use_n <= 12 ? 12 : 16));
 
                     // Exact lossless multi-round tree rejection sampling (greedy & stochastic SpecInfer)
                     int cur = 0;
@@ -24443,13 +24448,21 @@ int main(int argc, char** argv) {
                 // Choose next round's tree width via EMA hysteresis controller
                 const int prev_W = cur_W;
                 if (!initial) cur_W = choose_next_W(a, next_is_probe);
-                next_is_probe = (!initial && prev_W == 1 && cur_W == 8);
+                next_is_probe = (!initial && prev_W == 1 && cur_W == 4);
+
+                // Keep prompt-lookup suffix index updated when --suffix-draft > 0
+                for (int i = 0; i < n_keep; ++i) sfx.append(emitted[i]);
 
                 // Gather taps strictly along accepted_nodes[0..n_keep-1] -> advance 2K BF16 ring & build next tree
                 const int32_t next_anchor = emitted[n_keep - 1];
                 if (!ver.gather_tree_taps(df2.landing(), df2.device(), acc_nodes, n_keep, df2.stream(), err)) {
                     std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                     return 1;
+                }
+                int sfx_k = 0;
+                if (o.suffix_draft > 0 && cur_W > 1) {
+                    const int sfx_want = std::min(cur_W - 1, 7);   // depth <= 7
+                    sfx_k = sfx.propose(sfx_want, sbuf.data());
                 }
                 if (cur_W == 1) {
                     // Keep DFlash2 2K ring up-to-date asynchronously with zero draft block overhead
@@ -24458,6 +24471,20 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     have_tree = false;
+                } else if (sfx_k >= 3 && sfx.last_match() >= 4) {
+                    // Strong suffix match: build a fast 0-ms chain tree while updating DFlash2 2K ring asynchronously
+                    if (!df2.context_async(df2.landing(), n_keep, p, err)) {
+                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                    tree_tok[0] = next_anchor; tree_par[0] = -1; tree_prob[0] = 1.0f;
+                    tree_n = 1 + sfx_k;
+                    for (int j = 0; j < sfx_k; ++j) {
+                        tree_tok[1 + j] = sbuf[(size_t) j];
+                        tree_par[1 + j] = j;
+                        tree_prob[1 + j] = 1.0f;
+                    }
+                    have_tree = true;
                 } else {
                     const int max_n = std::min(cur_W, kMaxTree);
                     if (!df2.draft_tree(df2.landing(), n_keep, p, next_anchor, max_n, min_child_p,
@@ -24492,11 +24519,15 @@ int main(int argc, char** argv) {
                         steady_ms > 0.0 ? (double) steady_toks * 1000.0 / steady_ms : 0.0,
                         rounds > 1 ? steady_ms / (double) (rounds - 1) : 0.0);
             std::printf("%-24s", "tree buckets");
-            for (int b : {1, 8, 12, 16}) {
+            for (int b : {1, 4, 8, 12, 16}) {
                 if (bucket_rounds[b] > 0)
                     std::printf(" W%d:%lld(%.2fms)", b, (long long) bucket_rounds[b], bucket_ms[b] / (double) bucket_rounds[b]);
             }
             std::printf("\n");
+            {
+                const std::string pt = ver.profile_by_t_report();
+                if (!pt.empty()) std::printf("GPU stages per window width (ms):\n%s", pt.c_str());
+            }
         } else
 #endif
         while ((int64_t) produced.size() < max_new) {

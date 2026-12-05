@@ -102,6 +102,13 @@ struct Df2RingBatch {
 };
 void df2_kv_ring_batch(const float* kin, const float* vin, const float* gk, const int32_t* pos, const int32_t* row_slot,
                        const float* table, const Df2RingBatch& rb, int slots, int rows, int heads, float eps, void* stream);
+void df2_kv_ring_batch_dev(const float* kin, const float* vin, const float* gk, const int32_t* pos, const int32_t* row_slot,
+                           const float* table, const Df2RingBatch* rb_dev, int slots, int rows, int heads, float eps, void* stream);
+
+/// Phase 3.5: Batched multi-slot DFlash2 Tensor-Core attention (all `n_slots` slots in 2 launches per layer, graph-capturable!).
+void df2_attention_batch(const float* q, const Df2RingBatch* rb_dev, const float* kblk, const float* vblk,
+                         const int32_t* anchor_pos, const int32_t* epochs, int n_slots, int ring_slots, int window,
+                         float* part_batch, void* xq, float* xd, void* stream, int nh, int nkv);
 
 /// Phase 3 Step 5: Gather `ndraft_per_slot` draft rows (local rows 1..ndraft_per_slot) per active slot out of [n_slots][8][H] into contiguous [n_slots * ndraft_per_slot][H].
 void df2_gather_draft_rows(const float* fn, float* dst, int n_slots, int ndraft_per_slot, int H, void* stream);

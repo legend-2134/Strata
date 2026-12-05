@@ -83,11 +83,12 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 void gdn_conv_l2_tree(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                       int qk_heads, float eps, int max_t, const TreeGdnMeta* meta_dev, void* stream);
 
-/// Phase 3: Single-launch DFS register-resident FP32 GDN tree recurrence + output norm/gate.
-/// Persistent `state` is READ-ONLY during verify; branch points checkpoint into shared 1-layer `tree_state_scratch`.
+/// Phase 3/3.5: Depth-level-parallel FP32 GDN tree recurrence + output norm/gate.
+/// Persistent `state` is READ-ONLY during verify; internal nodes write `tree_state_scratch[u]` (leaves skip write).
 void gdn_step_norm_tree(const float* state, float* tree_state_scratch, const float* h, int conv_channels,
                         const float* gate, const float* beta, const float* z, const float* gamma, float eps,
-                        float* y, int h_k, int h_v, int max_t, const TreeGdnMeta* meta_dev, void* stream);
+                        float* y, int h_k, int h_v, int max_t, const TreeGdnMeta* meta_dev, void* stream,
+                        int max_levels = kTreeMaxLevels);
 
 /// Phase 3: Single fused post-verify commit of accepted path `commit_dev->nodes[0..n_keep-1]` across all `n_layers`
 /// GDN layers (1 launch for conv history + 1 launch for FP32 recurrent state replay).
@@ -95,6 +96,40 @@ void gdn_commit_tree_layers(float* state, int64_t state_stride, int64_t conv_off
                             const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                             int conv_channels, int h_k, int h_v, int n_layers, const TreeCommitMeta* commit_dev,
                             void* stream);
+
+/// Phase 3.5: Fused multi-slot, multi-layer GDN batch commit (2 launches total for ALL 30 GDN layers x <=8 slots!).
+struct GdnBatchCommitGroups {
+    static constexpr int kMax = 8;
+    float* state_base[kMax] = {};        ///< slot's gdn_state pointer for layer 0 of this stage
+    const int32_t* keep[kMax] = {};      ///< commitb_ + slot * CB (keep[0] = n_keep)
+    int first[kMax] = {};                ///< first row index in window [0..S)
+    int n = 0;                           ///< number of active slot groups (<= 8)
+};
+void gdn_commit_batch_layers(const GdnBatchCommitGroups& groups, int64_t state_stride, int64_t conv_off,
+                             const float* qkv, int64_t qkv_stride, const float* h, int64_t h_stride,
+                             const float* gate, const float* beta, int64_t gb_stride,
+                             int conv_channels, int h_k, int h_v, int n_layers, void* stream);
+
+/// Phase 4: Compact on-policy distillation record (10,528 B/tok: header + top-32 logprobs + 5x2048 FP8 E4M3fn taps).
+struct DistillRecord {
+    int32_t slot_id;
+    int32_t pos;
+    int32_t input_tok;
+    int32_t emitted_tok;
+    float logsumexp;
+    uint16_t tap_scales[5];
+    uint16_t flags;
+    int32_t top_ids[32];
+    float top_logprobs[32];
+    uint8_t tap_fp8[5 * 2048];
+};
+static_assert(sizeof(DistillRecord) == 10528, "DistillRecord size mismatch");
+
+/// Pack `n_rows` decode rows' taps (`[n_rows, n_taps, n_embd]`) to FP8 E4M3fn + extract exact top-32 logprobs
+/// from `logits` (`[n_rows, n_vocab]`) directly on GPU into `out_recs[0..n_rows-1]`.
+void distill_pack_rows(const float* taps, const float* logits, int n_rows, int n_taps, int n_embd, int n_vocab,
+                       void* scratch, DistillRecord* out_recs, void* stream);
+size_t distill_pack_scratch_bytes(int max_rows);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be

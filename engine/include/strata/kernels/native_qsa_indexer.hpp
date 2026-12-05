@@ -74,6 +74,8 @@ struct QsaIndexerGroups {
     static constexpr int kMax = 16;
     int first[kMax] = {};
     int count[kMax] = {};
+    const float* tail_src[kMax] = {};     ///< optional: restore tail from snapshot before appending (batch commit)
+    const int32_t* pos_ptr[kMax] = {};    ///< optional: per-group pos array (stride 1) overriding relative_pos_device
     float* tail[kMax] = {};
     float* dead[kMax] = {};
     float* pooled[kMax] = {};

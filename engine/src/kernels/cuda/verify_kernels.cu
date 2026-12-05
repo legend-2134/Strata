@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/fp8_e4m3.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/emulate.hpp"
@@ -378,6 +379,80 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_split_tree_kernel(const floa
     }
 }
 
+// Phase 3.5: Depth-level-parallel FP32 GDN tree step — executes all siblings at depth `level` concurrently
+// across CTAs (`h_v * 4 * count_at_level`) and skips global `tree_S` writes for leaf nodes!
+// Bitwise-identical `fmaf` order to `gdn_step_split_tree_kernel` and `T=1` sequential GDN.
+__global__ void __launch_bounds__(32 * RG) gdn_step_level_tree_kernel(const float* __restrict__ state,
+                                                                      float* __restrict__ tree_S,
+                                                                      const float* __restrict__ hbuf, int C,
+                                                                      const float* __restrict__ gate,
+                                                                      const float* __restrict__ beta,
+                                                                      float* __restrict__ y, int h_k, int h_v,
+                                                                      int level, const TreeGdnMeta* __restrict__ meta) {
+    const int sib = (int) blockIdx.z;
+    if (sib >= meta->lvl_count[level]) return;
+    __shared__ float sk[S], sq[S];
+    __shared__ float red[RG][32];
+    const int head = (int) blockIdx.x;
+    const int cg = (int) blockIdx.y;      // 0..3 (32 columns per CTA)
+    const int lc = (int) threadIdx.x;     // 0..31
+    const int col = cg * 32 + lc;
+    const int rg = (int) threadIdx.y;     // 0..3
+    const int tid = rg * 32 + lc;         // 0..127
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+
+    const int u = meta->lvl_node[level][sib];
+    const int p = meta->lvl_parent[level][sib];
+    const size_t slot_stride = (size_t) h_v * S * S;
+    const size_t cta_off = (((size_t) head * 4 + (size_t) cg) * RG + (size_t) rg) * (RPG * 32) + (size_t) lc;
+
+    float s[RPG];
+    if (p < 0) {
+        const float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+        const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    } else {
+        const float* sp = tree_S + (size_t) p * slot_stride + cta_off;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = sp[(size_t) r * 32];
+    }
+
+    const float* ht = hbuf + (size_t) u * C;
+    sk[tid] = ht[qk + qh * S + tid];
+    sq[tid] = ht[qh * S + tid];
+    __syncthreads();
+
+    const float g = __expf(gate[(size_t) u * h_v + head]);
+    float kv = 0.0f;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+    red[rg][lc] = kv;
+    __syncthreads();
+    const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
+    const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) u * h_v + head];
+    float o = 0.0f;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) {
+        s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+        o = fmaf(s[r], sq[rg * RPG + r], o);
+    }
+    __syncthreads();
+    red[rg][lc] = o;
+    __syncthreads();
+    if (rg == 0) {
+        y[(size_t) u * value_dim + head * S + col] =
+            (red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc]) * rsqrtf((float) S);
+    }
+    if (meta->has_child[u]) {
+        float* sp = tree_S + (size_t) u * slot_stride + cta_off;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) sp[(size_t) r * 32] = s[r];
+    }
+}
+
 __global__ void gdn_conv_commit_tree_layers_kernel(float* __restrict__ hist0, long long hist_stride,
                                                    const float* __restrict__ qkv0, long long qkv_stride,
                                                    int C, const TreeCommitMeta* __restrict__ commit) {
@@ -442,6 +517,76 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_tree_layers_kernel(
         __syncthreads();
         const float kv_col = red[0][col_local] + red[1][col_local] + red[2][col_local] + red[3][col_local];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) u * h_v + head];
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+}
+
+// Phase 3.5: Fused multi-slot, multi-layer GDN batch commit (2 launches total for all 30 layers x <=8 slots!)
+__global__ void gdn_conv_commit_batch_layers_kernel(GdnBatchCommitGroups G, long long state_stride, long long conv_off,
+                                                    const float* __restrict__ qkv0, long long qkv_stride, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int layer = (int) blockIdx.y;
+    const int gi = (int) blockIdx.z;
+    const int n = *G.keep[gi];
+    if (n <= 0) return;
+    float* hist = G.state_base[gi] + (long long) layer * state_stride + conv_off;
+    const float* qkv = qkv0 + (long long) layer * qkv_stride + (size_t) G.first[gi] * C;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;
+        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_step_commit_batch_layers_kernel(
+    GdnBatchCommitGroups G, long long state_stride, const float* __restrict__ hbuf0, long long h_stride,
+    int C, const float* __restrict__ gate0, const float* __restrict__ beta0, long long gb_stride,
+    int h_k, int h_v, int n_layers) {
+    const int z = (int) blockIdx.z;
+    const int gi = z / n_layers;
+    const int layer = z - gi * n_layers;
+    const int n = *G.keep[gi];
+    if (n <= 0) return;
+    const int first = G.first[gi];
+    float* state = G.state_base[gi] + (long long) layer * state_stride;
+    const float* hbuf = hbuf0 + (long long) layer * h_stride + (size_t) first * C;
+    const float* gate = gate0 + (long long) layer * gb_stride + (size_t) first * h_v;
+    const float* beta = beta0 + (long long) layer * gb_stride + (size_t) first * h_v;
+    __shared__ float sk[S];
+    __shared__ float red[RG][32];
+    const int head = blockIdx.x;
+    const int col_local = threadIdx.x;
+    const int col = blockIdx.y * 32 + col_local;
+    const int rg = threadIdx.y;
+    const int tid = rg * 32 + col_local;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int t = 0; t < n; ++t) {
+        const float* ht = hbuf + (size_t) t * C;
+        __syncthreads();
+        sk[tid] = ht[qk + qh * S + tid];
+        __syncthreads();
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][col_local] = kv;
+        __syncthreads();
+        const float kv_col = red[0][col_local] + red[1][col_local] + red[2][col_local] + red[3][col_local];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
 #pragma unroll
         for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
     }
@@ -1562,16 +1707,31 @@ void gdn_conv_l2_tree(const float* history, const float* qkv, const float* conv_
 
 void gdn_step_norm_tree(const float* state, float* tree_state_scratch, const float* h, int conv_channels,
                         const float* gate, const float* beta, const float* z, const float* gamma, float eps,
-                        float* y, int h_k, int h_v, int max_t, const TreeGdnMeta* meta_dev, void* stream) {
+                        float* y, int h_k, int h_v, int max_t, const TreeGdnMeta* meta_dev, void* stream,
+                        int max_levels) {
     if (!state || !tree_state_scratch || !h || !gate || !beta || !z || !gamma || !y || !meta_dev ||
         h_k <= 0 || h_v % h_k || max_t < 1 || max_t > kTreeMaxNodes) {
         std::fprintf(stderr, "gdn_step_norm_tree: invalid arguments\n");
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
-    gdn_step_split_tree_kernel<<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, st>>>(
-        state, tree_state_scratch, h, conv_channels, gate, beta, y, h_k, h_v, meta_dev);
-    check("gdn_step_split_tree");
+    static const bool lvl_on = [] {
+        const char* v = std::getenv("STRATA_GDN_TREE_LVL");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (lvl_on && max_t >= 2) {
+        const int n_lvls = std::max(1, std::min(max_levels, std::min(max_t, kTreeMaxLevels)));
+        for (int d = 0; d < n_lvls; ++d) {
+            const int max_sib = (d == 0) ? 1 : std::max(1, max_t - d);
+            gdn_step_level_tree_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) max_sib), dim3(32, RG), 0, st>>>(
+                state, tree_state_scratch, h, conv_channels, gate, beta, y, h_k, h_v, d, meta_dev);
+        }
+        check("gdn_step_level_tree");
+    } else {
+        gdn_step_split_tree_kernel<<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, st>>>(
+            state, tree_state_scratch, h, conv_channels, gate, beta, y, h_k, h_v, meta_dev);
+        check("gdn_step_split_tree");
+    }
     gdn_out_norm_kernel<false><<<dim3((unsigned) h_v, (unsigned) max_t), dim3(S, RG), 0, st>>>(
         z, gamma, eps, y, h_v, max_t, &meta_dev->n_nodes, 0, nullptr);
     check("gdn_out_norm_tree");
@@ -1594,6 +1754,266 @@ void gdn_commit_tree_layers(float* state, int64_t state_stride, int64_t conv_off
         state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
         h_k, h_v, commit_dev);
     check("gdn_step_commit_tree_layers");
+}
+
+void gdn_commit_batch_layers(const GdnBatchCommitGroups& groups, int64_t state_stride, int64_t conv_off,
+                             const float* qkv, int64_t qkv_stride, const float* h, int64_t h_stride,
+                             const float* gate, const float* beta, int64_t gb_stride,
+                             int conv_channels, int h_k, int h_v, int n_layers, void* stream) {
+    if (n_layers <= 0 || groups.n <= 0) return;
+    if (groups.n > GdnBatchCommitGroups::kMax || !qkv || !h || !gate || !beta || h_k <= 0 || h_v % h_k) {
+        std::fprintf(stderr, "gdn_commit_batch_layers: invalid arguments\n");
+        std::exit(1);
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_conv_commit_batch_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers, (unsigned) groups.n), 256, 0, st>>>(
+        groups, (long long) state_stride, (long long) conv_off, qkv, (long long) qkv_stride, conv_channels);
+    check("gdn_conv_commit_batch_layers");
+    gdn_step_commit_batch_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) (n_layers * groups.n)), dim3(32, RG), 0, st>>>(
+        groups, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
+        h_k, h_v, n_layers);
+    check("gdn_step_commit_batch_layers");
+}
+
+// ===================================== PHASE 4: ON-POLICY DISTILLATION PACKER =====================================
+namespace {
+constexpr int kDistillChunks = 64;
+constexpr int kDistillTopK = 32;
+
+struct DistillChunkOut {
+    float max_val;
+    float sum_exp;
+    float top_val[kDistillTopK];
+    int32_t top_id[kDistillTopK];
+};
+
+__global__ void __launch_bounds__(256) distill_quant_taps_kernel(
+    const float* __restrict__ taps, int n_taps, int n_embd, DistillRecord* __restrict__ recs) {
+    __shared__ float smax[8];
+    const int tap = (int) blockIdx.x;
+    const int row = (int) blockIdx.y;
+    const int t = (int) threadIdx.x;
+    const int lane = t & 31, warp = t >> 5;
+    const float* src = taps + ((size_t) row * n_taps + tap) * n_embd;
+
+    float amax = 0.0f;
+    for (int i = t; i < n_embd; i += 256) amax = fmaxf(amax, fabsf(src[i]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    if (lane == 0) smax[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 8) ? smax[lane] : 0.0f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) smax[0] = m;
+    }
+    __syncthreads();
+
+    const float sc_raw = smax[0] > 0.0f ? (smax[0] / 448.0f) : 1.0f;
+    const __half sc_h = __float2half_rn(sc_raw);
+    const float sc = __half2float(sc_h);
+    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    if (t == 0) recs[row].tap_scales[tap] = __half_as_ushort(sc_h);
+    uint8_t* dst = recs[row].tap_fp8 + (size_t) tap * n_embd;
+    for (int i = t; i < n_embd; i += 256) {
+        dst[i] = fp8_e4m3_from_f32(src[i] * inv_sc);
+    }
+}
+
+__global__ void __launch_bounds__(256) distill_topk32_stage1_kernel(
+    const float* __restrict__ logits, int n_vocab, DistillChunkOut* __restrict__ chunks) {
+    __shared__ float s_val[8];
+    __shared__ int32_t s_id[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_thr;
+    __shared__ int32_t s_thr_id;
+    __shared__ float s_max;
+
+    const int ch = (int) blockIdx.x;
+    const int row = (int) blockIdx.y;
+    const int t = (int) threadIdx.x;
+    const int lane = t & 31, warp = t >> 5;
+    const int per = (n_vocab + kDistillChunks - 1) / kDistillChunks;
+    const int lo = ch * per;
+    const int hi = min(n_vocab, lo + per);
+    const float* lg = logits + (size_t) row * n_vocab;
+
+    // Pass 1: chunk max
+    float lmax = -1e38f;
+    for (int i = lo + t; i < hi; i += 256) {
+        const float v = lg[i];
+        if (v > lmax) lmax = v;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
+    if (lane == 0) s_val[warp] = lmax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 8) ? s_val[lane] : -1e38f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) s_max = m;
+    }
+    __syncthreads();
+    const float cmax = s_max;
+
+    // Pass 2: chunk sum_exp AND per-thread top-4 local cache? Simple exact top-32 selection over chunk!
+    float lsum = 0.0f;
+    for (int i = lo + t; i < hi; i += 256) lsum += __expf(lg[i] - cmax);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) lsum += __shfl_xor_sync(0xffffffffu, lsum, o);
+    if (lane == 0) s_sum[warp] = lsum;
+    __syncthreads();
+    if (warp == 0) {
+        float sm = (lane < 8) ? s_sum[lane] : 0.0f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, o);
+        if (lane == 0) {
+            chunks[row * kDistillChunks + ch].max_val = cmax;
+            chunks[row * kDistillChunks + ch].sum_exp = sm;
+        }
+    }
+
+    // Pass 3: exact top-32 in chunk (store thread's local top-2 first? Even simpler: each thread tracks its top-32?
+    // No, hi-lo <= 3880 -> 16 vals/thread in registers -> 32 passes in registers = ZERO global memory reads!)
+    float reg_v[16];
+    int32_t reg_id[16];
+    int nreg = 0;
+    for (int i = lo + t; i < hi && nreg < 16; i += 256) {
+        reg_v[nreg] = lg[i];
+        reg_id[nreg] = i;
+        ++nreg;
+    }
+    DistillChunkOut* out = chunks + row * kDistillChunks + ch;
+    for (int k = 0; k < kDistillTopK; ++k) {
+        float bv = -1e38f;
+        int32_t bi = -1;
+        int bpos = -1;
+        for (int j = 0; j < nreg; ++j) {
+            if (reg_v[j] > bv) { bv = reg_v[j]; bi = reg_id[j]; bpos = j; }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { s_val[warp] = bv; s_id[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            float wv = (lane < 8) ? s_val[lane] : -1e38f;
+            int32_t wi = (lane < 8) ? s_id[lane] : -1;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, wi, o);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) {
+                s_thr = wv;
+                s_thr_id = wi;
+                out->top_val[k] = wv;
+                out->top_id[k] = wi;
+            }
+        }
+        __syncthreads();
+        if (bpos >= 0 && reg_id[bpos] == s_thr_id) reg_v[bpos] = -1e38f;
+    }
+}
+
+__global__ void __launch_bounds__(256) distill_topk32_stage2_kernel(
+    const DistillChunkOut* __restrict__ chunks, DistillRecord* __restrict__ recs) {
+    __shared__ float s_val[8];
+    __shared__ int32_t s_id[8];
+    __shared__ float s_lse;
+    __shared__ int32_t s_pick_id;
+
+    const int row = (int) blockIdx.x;
+    const int t = (int) threadIdx.x;
+    const int lane = t & 31, warp = t >> 5;
+    const DistillChunkOut* chs = chunks + row * kDistillChunks;
+
+    // 1. Exact global logsumexp across 64 chunks
+    if (warp == 0) {
+        float m = -1e38f;
+        for (int c = lane; c < kDistillChunks; c += 32) m = fmaxf(m, chs[c].max_val);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float se = 0.0f;
+        for (int c = lane; c < kDistillChunks; c += 32) se += chs[c].sum_exp * __expf(chs[c].max_val - m);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) se += __shfl_xor_sync(0xffffffffu, se, o);
+        if (lane == 0) {
+            const float lse = m + logf(fmaxf(se, 1e-38f));
+            s_lse = lse;
+            recs[row].logsumexp = lse;
+        }
+    }
+    __syncthreads();
+    const float lse = s_lse;
+
+    // 2. Exact global top-32 over 64 * 32 = 2048 candidates (8 per thread in registers!)
+    float rv[8];
+    int32_t ri[8];
+    for (int j = 0; j < 8; ++j) {
+        const int idx = t + j * 256;
+        const int c = idx / kDistillTopK;
+        const int k = idx % kDistillTopK;
+        rv[j] = chs[c].top_val[k];
+        ri[j] = chs[c].top_id[k];
+    }
+    for (int k = 0; k < kDistillTopK; ++k) {
+        float bv = -1e38f;
+        int32_t bi = -1;
+        int bpos = -1;
+        for (int j = 0; j < 8; ++j) {
+            if (rv[j] > bv) { bv = rv[j]; bi = ri[j]; bpos = j; }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { s_val[warp] = bv; s_id[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            float wv = (lane < 8) ? s_val[lane] : -1e38f;
+            int32_t wi = (lane < 8) ? s_id[lane] : -1;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, wi, o);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) {
+                s_pick_id = wi;
+                recs[row].top_ids[k] = wi;
+                recs[row].top_logprobs[k] = wv - lse;
+            }
+        }
+        __syncthreads();
+        if (bpos >= 0 && ri[bpos] == s_pick_id) rv[bpos] = -1e38f;
+    }
+}
+}  // namespace
+
+size_t distill_pack_scratch_bytes(int max_rows) {
+    return (size_t) max_rows * (size_t) kDistillChunks * sizeof(DistillChunkOut);
+}
+
+void distill_pack_rows(const float* taps, const float* logits, int n_rows, int n_taps, int n_embd, int n_vocab,
+                       void* scratch, DistillRecord* out_recs, void* stream) {
+    if (n_rows <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    distill_quant_taps_kernel<<<dim3((unsigned) n_taps, (unsigned) n_rows), 256, 0, st>>>(
+        taps, n_taps, n_embd, out_recs);
+    distill_topk32_stage1_kernel<<<dim3((unsigned) kDistillChunks, (unsigned) n_rows), 256, 0, st>>>(
+        logits, n_vocab, static_cast<DistillChunkOut*>(scratch));
+    distill_topk32_stage2_kernel<<<(unsigned) n_rows, 256, 0, st>>>(
+        static_cast<const DistillChunkOut*>(scratch), out_recs);
+    check("distill_pack_rows");
 }
 
 namespace {

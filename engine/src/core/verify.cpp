@@ -32,6 +32,8 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#else
+#include <sys/statvfs.h>
 #endif
 
 #include "strata/core/native_head.hpp"
@@ -2154,7 +2156,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (tree_rec_) {
                     strata::kernels::gdn_step_norm_tree(state, tree_gdn_state_, hb, (int) C, gate, beta, z_,
                                                         (const float*) wnm->data, EPS, y_, (int) HK, (int) HV,
-                                                        n, &d_tree_meta_->gdn, cs);
+                                                        n, &d_tree_meta_->gdn, cs, (n <= 4) ? 4 : 8);
                 } else if (batch_rec_ && batch_gdn_ok) {
                     strata::kernels::gdn_step_norm_groups(gdn_rg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                                                           y_, (int) HK, (int) HV, keep_rows, cs,
@@ -3373,6 +3375,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump;
+        strata::kernels::Sm86DenseEntry p2_head_e{};
+        const bool p2_head_hoist = head_ != nullptr && head_->loaded() &&
+                                   strata::kernels::sm86_dense_lookup(head_->weights(), p2_head_e) &&
+                                   p2_head_e.n_in == (int) N && p2_head_e.n_out == (int) n_vocab_;
+        if (p2_head_hoist && T <= kFusedGrWideT && !fuse_head_gr && head_mix_multi_enabled() &&
+            hd->hc_q8 == nullptr && hu->hc_q8 == nullptr &&
+            hn->kind == WeightKind::F32 && hd->kind == WeightKind::Bf16InF32 && hu->kind == WeightKind::Bf16InF32) {
+            // Phase 3.5: single-pass output_hc + single-pass Q6_K SoA LM Head over ALL T <= 16 rows
+            // (eliminates reading the 417 MB Q6_K head twice at T=12/16 and 8x128K M=16: -0.55 ms!).
+            FusedGrArgs fa[kFusedGrWideT];
+            for (int t = 0; t < T; ++t) {
+                FusedGrArgs& a = fa[t];
+                a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
+                a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
+                a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
+                a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC; a.mixed = head_mixed_ + t * N;
+            }
+            fused_gr_read_multi(fa, T, xn_, cs);
+            try {
+                strata::kernels::sm86_try_dense_f32(head_->weights(), head_mixed_, head_logits_,
+                                                    (int) N, (int) n_vocab_, T, cs);
+            } catch (const std::exception& e) {
+                err = std::string("verify head: ") + e.what();
+                return false;
+            }
+        } else
       for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
         const int HT = std::min(T - h0, kFusedGrMaxT);   // this chunk's columns: h0 .. h0 + HT
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
@@ -5098,13 +5126,38 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        const int64_t gdn_start = gdn_index;
+        int64_t n_gdn_stage = 0;
+        for (int64_t l = lb_; l < le_; ++l) if (!is_qsa_layer(g, l)) ++n_gdn_stage;
+
+        // Phase 3.5: Fused multi-slot, multi-layer GDN batch commit (2 launches total for ALL 30 layers x <=8 slots!)
+        GdnBatchCommitGroups gdn_bg{};
+        bool gdn_fused_ok = (n_gdn_stage > 0);
+        for (int t = 0; t < S && gdn_fused_ok;) {
+            const int first = t;
+            while (t < S && rows[t] == rows[first]) ++t;
+            if (gdn_bg.n >= GdnBatchCommitGroups::kMax) { gdn_fused_ok = false; break; }
+            SessionState& sx = *slots_[(size_t) rows[first]];
+            gdn_bg.state_base[gdn_bg.n] = sx.gdn_state + (size_t) (gdn_start - sx.gdn_ord0) * gdn_floats;
+            gdn_bg.keep[gdn_bg.n] = commitb_ + (size_t) rows[first] * CB;
+            gdn_bg.first[gdn_bg.n] = first;
+            ++gdn_bg.n;
+        }
+        if (gdn_fused_ok && gdn_bg.n > 0) {
+            const int64_t conv_off = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            gdn_commit_batch_layers(gdn_bg, (int64_t) gdn_floats, conv_off,
+                                    qkv_L_ + (size_t) gdn_start * MT * C, (int64_t) MT * C,
+                                    h_L_ + (size_t) gdn_start * MT * C, (int64_t) MT * C,
+                                    gate_L_ + (size_t) gdn_start * MT * HV, beta_L_ + (size_t) gdn_start * MT * HV,
+                                    (int64_t) MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) n_gdn_stage, cs_);
+        }
+
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
+                if (gdn_fused_ok) { ++gdn_index; continue; }
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
-                // STRATA_BATCH_GDN_GROUPS=1: one-row groups (no --batch-mtp proposals) commit their recurrence
-                // in one launch for all slots; the conv commits stay per slot
                 bool one_row = S <= 8;
                 for (int t = 1; one_row && t < S; ++t) one_row = rows[t] != rows[t - 1];
                 strata::kernels::GdnGroups gg;
@@ -5131,7 +5184,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                         z_ + (size_t) first * ZV, (const float*) wnm->data, EPS,
                                         y_dummy_ + (size_t) first * ZV, (int) g.ssm_k_heads,
                                         (int) HV, t - first, keep, cs_,
-                                        t - first > 1 ? t - first : 0);   // a 1-row group keeps the 0.1.39 kernel
+                                        t - first > 1 ? t - first : 0);
                 }
                 if (gg.n > 0)
                     gdn_step_norm_groups(gg, h_L_ + (size_t) gdn_index * MT * C, (int) C,
@@ -5142,19 +5195,47 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
             } else {
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
+                // Phase 3.5: Fused per-QSA-layer multi-slot indexer tail restore + append (1 launch/layer instead of 24!)
+                QsaIndexerGroups ig{};
+                int64_t mc = -1;
+                bool ig_ok = true;
                 for (int t = 0; t < S;) {
                     const int first = t;
                     while (t < S && rows[t] == rows[first]) ++t;
                     const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
-                    copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
-                                     TS, cs_);
-                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
-                                               st.idx_pooled_fp8, st.idx_pooled_scale};
-                    for (int u = first; u < t; ++u)
-                        native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
-                                                  commitb_ + (size_t) rows[first] * CB + 2 + (u - first),
-                                                  0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                  rope_scaling(), cs_);
+                    if (ig.n >= QsaIndexerGroups::kMax || (mc >= 0 && st.max_cells != mc)) { ig_ok = false; break; }
+                    mc = st.max_cells;
+                    ig.first[ig.n] = first;
+                    ig.count[ig.n] = t - first;
+                    ig.tail_src[ig.n] = tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS;
+                    ig.pos_ptr[ig.n] = commitb_ + (size_t) rows[first] * CB + 2;
+                    ig.tail[ig.n] = st.idx_tail;
+                    ig.dead[ig.n] = st.idx_dead;
+                    ig.pooled[ig.n] = st.idx_pooled;
+                    ig.block_pos[ig.n] = st.idx_block_pos;
+                    ig.pooled_fp8[ig.n] = st.idx_pooled_fp8;
+                    ig.pooled_scale[ig.n] = st.idx_pooled_scale;
+                    ++ig.n;
+                }
+                if (ig_ok && ig.n > 0) {
+                    native_qsa_indexer_append_groups(idx_raw_L_ + (size_t) (qsa_index * MT) * ID,
+                                                     nullptr, 1, 0, (const float*) wikn->data, EPS, ig, s, mc,
+                                                     rope_scaling(), cs_);
+                } else {
+                    for (int t = 0; t < S;) {
+                        const int first = t;
+                        while (t < S && rows[t] == rows[first]) ++t;
+                        const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
+                        copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
+                                         TS, cs_);
+                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
+                                                   st.idx_pooled_fp8, st.idx_pooled_scale};
+                        for (int u = first; u < t; ++u)
+                            native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
+                                                      commitb_ + (size_t) rows[first] * CB + 2 + (u - first),
+                                                      0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                      rope_scaling(), cs_);
+                    }
                 }
                 ++qsa_index;
             }
@@ -5817,6 +5898,76 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
         if (!sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        // Phase 4: opt-in GPU on-policy distillation trace dumper (100% disabled when STRATA_DISTILL_DIR unset!)
+        if (tap_dev_ != nullptr && head_logits_ != nullptr && tap_layers_.size() == 5 && g.n_embd == 2048) {
+            static const char* distill_dir = std::getenv("STRATA_DISTILL_DIR");
+            if (distill_dir != nullptr && distill_dir[0] != '\0') {
+                static struct DistillDumper {
+                    FILE* fp = nullptr;
+                    void* d_scratch = nullptr;
+                    strata::kernels::DistillRecord* d_recs = nullptr;
+                    strata::kernels::DistillRecord* h_recs = nullptr;
+                    int cap = 0;
+                    int64_t n_win = 0;
+                    bool stopped = false;
+                    ~DistillDumper() {
+                        if (fp) { std::fflush(fp); std::fclose(fp); }
+                        if (d_scratch) cudaFree(d_scratch);
+                        if (d_recs) cudaFree(d_recs);
+                        if (h_recs) cudaFreeHost(h_recs);
+                    }
+                } dd;
+                if (!dd.stopped) {
+                    if (dd.fp == nullptr) {
+                        std::string path = std::string(distill_dir) + "/trace.bin";
+                        dd.fp = std::fopen(path.c_str(), "ab");
+                        if (dd.fp == nullptr) {
+                            std::fprintf(stderr, "strata distill: failed to open %s\n", path.c_str());
+                            dd.stopped = true;
+                        } else {
+                            dd.cap = 16;
+                            if (cudaMalloc(&dd.d_scratch, distill_pack_scratch_bytes(dd.cap)) != cudaSuccess ||
+                                cudaMalloc(&dd.d_recs, (size_t) dd.cap * sizeof(DistillRecord)) != cudaSuccess ||
+                                cudaHostAlloc((void**) &dd.h_recs, (size_t) dd.cap * sizeof(DistillRecord), cudaHostAllocDefault) != cudaSuccess) {
+                                std::fprintf(stderr, "strata distill: buffer alloc failed\n");
+                                dd.stopped = true;
+                            } else {
+                                std::fprintf(stderr, "strata distill: recording FP8 taps + top-32 logprobs to %s\n", path.c_str());
+                            }
+                        }
+                    }
+#if !defined(_WIN32)
+                    if (!dd.stopped && (dd.n_win & 255ll) == 0) {
+                        struct statvfs stv{};
+                        if (statvfs("/", &stv) == 0) {
+                            const uint64_t avail = (uint64_t) stv.f_bavail * (uint64_t) stv.f_frsize;
+                            if (avail < (30ull << 30)) {
+                                std::fprintf(stderr, "strata distill: < 30 GiB free on /, stopping trace capture cleanly\n");
+                                dd.stopped = true;
+                            }
+                        }
+                    }
+#endif
+                    if (!dd.stopped && S <= dd.cap) {
+                        distill_pack_rows(tap_dev_, head_logits_, S, 5, (int) g.n_embd, (int) n_vocab_,
+                                          dd.d_scratch, dd.d_recs, cs_);
+                        if (cudaMemcpyAsync(dd.h_recs, dd.d_recs, (size_t) S * sizeof(DistillRecord),
+                                            cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
+                            cudaStreamSynchronize(cs_) == cudaSuccess) {
+                            for (int t = 0; t < S; ++t) {
+                                dd.h_recs[t].slot_id = rows[t];
+                                dd.h_recs[t].pos = (int32_t) pos[t];
+                                dd.h_recs[t].input_tok = tokens[t];
+                                dd.h_recs[t].emitted_tok = out[t];
+                                dd.h_recs[t].flags = 0;
+                            }
+                            std::fwrite(dd.h_recs, sizeof(DistillRecord), (size_t) S, dd.fp);
+                            if ((++dd.n_win & 63ll) == 0) std::fflush(dd.fp);
+                        }
+                    }
+                }
+            }
+        }
         note_nonfinite(S, last_pos_b_);
         progress_at("decode");
         progress_beat();
@@ -6762,7 +6913,7 @@ void Verifier::stage_tree_inputs(int B, int n_nodes, const int32_t* tokens, cons
 bool Verifier::prepare_tree(std::string& err) {
     if (!ar_on()) return true;   // only pre-capture when all-resident single-stage
     if (!ensure_tree_buffers(err) || !capture_tree_commit(err)) return false;
-    for (int B : {8, 12, 16}) {
+    for (int B : {4, 8, 12, 16}) {
         if (B <= max_t_ && !capture_tree(B, err)) return false;
     }
     return true;
@@ -6794,7 +6945,7 @@ bool Verifier::run_tree(int n_nodes, const int32_t* tokens, const int32_t* paren
         err = "verify tree: requires all-resident VRAM expert cache";
         return false;
     }
-    int B = (n_nodes <= 8) ? 8 : (n_nodes <= 12 ? 12 : 16);
+    int B = (n_nodes <= 4) ? 4 : (n_nodes <= 8 ? 8 : (n_nodes <= 12 ? 12 : 16));
     if (B > max_t_) {
         err = "verify tree: bucket exceeds verifier max_t";
         return false;
@@ -6810,6 +6961,10 @@ bool Verifier::run_tree(int n_nodes, const int32_t* tokens, const int32_t* paren
             dtmp[i] = (i == 0) ? 0 : dtmp[parent[i]] + 1;
             if (dtmp[i] > max_depth) max_depth = dtmp[i];
         }
+    }
+    if (max_depth >= 8) {
+        err = "verify tree: tree depth exceeds 8 levels";
+        return false;
     }
     if (pos0 + max_depth + 1 > ss_->qsa_states[ss_->qsa_primary()].max_cells) {
         err = "verify tree: tree depth runs past max context";

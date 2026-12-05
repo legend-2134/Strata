@@ -12,21 +12,29 @@
 namespace strata::kernels {
 
 inline constexpr int kTreeMaxNodes = 16;
+inline constexpr int kTreeMaxLevels = 16;
 
 /// Device-side GDN tree metadata (copied from mapped staging inside static CUDA Graph).
 /// For each node t in [0, n_nodes):
 ///   conv_anc[t*3 + {0,1,2}] = {anc3(t), anc2(t), anc1(t)}:
 ///     >= 0 -> read qkv[idx * C + c]
 ///     <  0 -> read persistent conv_state[c * 3 + (-(val + 1))]
-/// For DFS register-resident FP32 state traversal (single launch per GDN layer, zero cross-CTA sync):
-///   dfs_node[step]        = tree node u visited at DFS step `step`
-///   dfs_reload_slot[step] = >=0 -> reload S from tree_S[slot] before step; -1 -> S already in regs!
-///   dfs_save_slot[step]   = >=0 -> save S into tree_S[slot] after step (only for branching parents); -1 -> skip
+/// Depth-level-parallel FP32 state traversal (all siblings at depth d run concurrently across CTAs!):
+///   n_levels              = max_depth + 1 (<= 8 for all DFlash2 trees)
+///   lvl_count[d]          = number of tree nodes at depth d
+///   lvl_node[d][k]        = node u at depth d, sibling index k
+///   lvl_parent[d][k]      = parent node p of u (-1 for d == 0)
+///   has_child[u]          = 1 iff u has >= 1 child (leaves skip writing tree_S[u]!)
 struct TreeGdnMeta {
     int32_t conv_anc[kTreeMaxNodes * 3] = {};
     int32_t dfs_node[kTreeMaxNodes] = {};
     int32_t dfs_reload_slot[kTreeMaxNodes] = {};
     int32_t dfs_save_slot[kTreeMaxNodes] = {};
+    int32_t lvl_count[kTreeMaxLevels] = {};
+    int32_t lvl_node[kTreeMaxLevels][kTreeMaxNodes] = {};
+    int32_t lvl_parent[kTreeMaxLevels][kTreeMaxNodes] = {};
+    int32_t has_child[kTreeMaxNodes] = {};
+    int32_t n_levels = 0;
     int32_t n_nodes = 0;
 };
 
@@ -70,10 +78,20 @@ inline void build_tree_meta(const int32_t* parent, int n_nodes, int32_t* depth_o
     qsa.n_nodes = n_nodes;
 
     int32_t depth[kTreeMaxNodes] = {};
+    int32_t max_d = 0;
     for (int i = 0; i < n_nodes; ++i) {
         depth[i] = (i == 0 || parent[i] < 0) ? 0 : depth[parent[i]] + 1;
         if (depth_out) depth_out[i] = depth[i];
+        if (depth[i] > max_d) max_d = depth[i];
+        if (i > 0 && parent[i] >= 0 && parent[i] < n_nodes) gdn.has_child[parent[i]] = 1;
+        const int d = depth[i];
+        if (d < kTreeMaxLevels) {
+            const int k = gdn.lvl_count[d]++;
+            gdn.lvl_node[d][k] = i;
+            gdn.lvl_parent[d][k] = (i == 0) ? -1 : parent[i];
+        }
     }
+    gdn.n_levels = max_d + 1;
 
     // Walk `dist` steps up the ancestor chain from node `t`.
     // Returns >= 0 if landing on a tree node, or -(hist_len - rem_past_root) - 1 if falling into history.

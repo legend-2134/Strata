@@ -3048,7 +3048,7 @@ void launch_iq3s_wl_tc(const void* w_soa, const void* x_ptr, float* y, int n_in,
 bool p2_unified_tc() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_P2_UNIFIED_TC");
-        return !(v != nullptr && v[0] == '0');
+        return v != nullptr && v[0] == '1';
     }();
     return on;
 }

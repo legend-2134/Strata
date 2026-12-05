@@ -596,7 +596,7 @@ __device__ __forceinline__ void df2_mma_bf16_m16n8k16(float (&d)[4], uint32_t a0
 
 constexpr int AS16 = 136;   // 128 bf16 + 8 pad (16-byte aligned, bank-conflict-free)
 constexpr int VS16 = 36;    // 32 bf16 + 4 pad (8-byte aligned)
-__global__ void __launch_bounds__(128) attn_part_tc_kernel(
+__device__ __forceinline__ void attn_part_tc_body(
     const float* __restrict__ q, const uint16_t* __restrict__ kring, const uint16_t* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
@@ -813,6 +813,30 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     (void) ring_slots; (void) window; (void) part; (void) variant; (void) tag; (void) epoch_ptr;
 #endif
 }
+
+__global__ void __launch_bounds__(128) attn_part_tc_kernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ kring, const uint16_t* __restrict__ vring,
+    const float* __restrict__ kblk, const float* __restrict__ vblk,
+    const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
+    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv) {
+    attn_part_tc_body(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, variant, tag, epoch_ptr, nh, nkv);
+}
+
+__global__ void __launch_bounds__(128) attn_part_tc_batch_kernel(
+    const float* __restrict__ q, const Df2RingBatch* __restrict__ rb,
+    const float* __restrict__ kblk, const float* __restrict__ vblk,
+    const int32_t* __restrict__ anchor_pos, const int32_t* __restrict__ epochs,
+    int ring_slots, int window, float* __restrict__ part_batch, size_t part_stride,
+    int variant, int nh, int nkv) {
+    const int s = (int) blockIdx.z;
+    attn_part_tc_body(q + (size_t) s * kDf2Rows * nh * HD,
+                      rb->kring[s], rb->vring[s],
+                      kblk + (size_t) s * kDf2Rows * nkv * HD,
+                      vblk + (size_t) s * kDf2Rows * nkv * HD,
+                      anchor_pos + s, ring_slots, window,
+                      part_batch + (size_t) s * part_stride, variant,
+                      rb->tag[s], epochs + s, nh, nkv);
+}
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
 
 __global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int nh) {
@@ -831,6 +855,29 @@ __global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __rest
     }
     const int row = qi >> 2, g = qi & 3;
     quant_block(L > 0.0f ? o / L : 0.0f, (grp * 4 + g) * (HD / 32) + (d >> 5), row, nh * HD, xq, xd);
+}
+
+__global__ void attn_merge_batch_kernel(const float* __restrict__ part_batch, size_t part_stride,
+                                        int8_t* __restrict__ xq, float* __restrict__ xd, int nh) {
+    const int s = (int) blockIdx.y;
+    const float* part = part_batch + (size_t) s * part_stride;
+    int8_t* xqs = xq + (size_t) s * kDf2Rows * nh * HD;
+    float* xds = xd + (size_t) s * kDf2Rows * (nh * HD / 32);
+    const int a = blockIdx.x;
+    const int n_grp = nh >> 2;
+    const int grp = a >> 5, qi = a & 31, d = threadIdx.x;
+    float M = -INFINITY;
+    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[(((size_t) c * n_grp + grp) * 32 + qi) * 130]);
+    float L = 0.0f, o = 0.0f;
+    for (int c = 0; c < kDf2MaxChunks; ++c) {
+        const float* p = part + (((size_t) c * n_grp + grp) * 32 + qi) * 130;
+        const float mc = p[0];
+        const float w = (mc == -INFINITY) ? 0.0f : __expf(mc - M);
+        L += p[1] * w;
+        o = fmaf(p[2 + d], w, o);
+    }
+    const int row = qi >> 2, g = qi & 3;
+    quant_block(L > 0.0f ? o / L : 0.0f, (grp * 4 + g) * (HD / 32) + (d >> 5), row, nh * HD, xqs, xds);
 }
 
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
@@ -1466,6 +1513,7 @@ __global__ void kv_ring_batch_kernel(const float* __restrict__ kin, const float*
                                      const float* __restrict__ table, Df2RingBatch rb, int slots, int heads, float eps) {
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const int s = row_slot[r];
+    if (s < 0) return;
     __shared__ float red[4];
     __shared__ float y[HD];
     const float x = kin[((size_t) r * heads + h) * HD + d];
@@ -1485,6 +1533,34 @@ __global__ void kv_ring_batch_kernel(const float* __restrict__ kin, const float*
     rb.vring[s][at] = df2_f32_to_bf16(vin[((size_t) r * heads + h) * HD + d]);
     if (rb.tag[s] != nullptr && h == 0 && d == 0)
         rb.tag[s][slot] = ((int64_t) rb.epoch[s] << 32) | (int64_t) pos[r];
+}
+
+__global__ void kv_ring_batch_dev_kernel(const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ gk,
+                                         const int32_t* __restrict__ pos, const int32_t* __restrict__ row_slot,
+                                         const float* __restrict__ table, const Df2RingBatch* __restrict__ rb,
+                                         int slots, int heads, float eps) {
+    const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const int s = row_slot[r];
+    if (s < 0) return;
+    __shared__ float red[4];
+    __shared__ float y[HD];
+    const float x = kin[((size_t) r * heads + h) * HD + d];
+    float ss = x * x;
+    ss = df2_wave_sum(ss);
+    if ((d & 31) == 0) red[d >> 5] = ss;
+    __syncthreads();
+    const float v = x * rsqrtf((red[0] + red[1] + red[2] + red[3]) / (float) HD + eps) * gk[d];
+    y[d] = v;
+    __syncthreads();
+    const int i = d & 63;
+    const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
+    const int slot = (int) (pos[r] % slots);
+    const size_t at = ((size_t) h * slots + slot) * HD + d;
+    const float k_rot = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
+    rb->kring[s][at] = df2_f32_to_bf16(k_rot);
+    rb->vring[s][at] = df2_f32_to_bf16(vin[((size_t) r * heads + h) * HD + d]);
+    if (rb->tag[s] != nullptr && h == 0 && d == 0)
+        rb->tag[s][slot] = ((int64_t) rb->epoch[s] << 32) | (int64_t) pos[r];
 }
 
 __global__ void gather_draft_rows_kernel(const float* __restrict__ fn, float* __restrict__ dst,
@@ -2262,6 +2338,28 @@ void df2_kv_ring_batch(const float* kin, const float* vin, const float* gk, cons
     if (rows <= 0) return;
     kv_ring_batch_kernel<<<dim3(rows, heads), HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, row_slot, table, rb, slots, heads, eps);
     check("kv_ring_batch");
+}
+
+void df2_kv_ring_batch_dev(const float* kin, const float* vin, const float* gk, const int32_t* pos, const int32_t* row_slot,
+                           const float* table, const Df2RingBatch* rb_dev, int slots, int rows, int heads, float eps, void* stream) {
+    if (rows <= 0) return;
+    kv_ring_batch_dev_kernel<<<dim3(rows, heads), HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, row_slot, table, rb_dev, slots, heads, eps);
+    check("kv_ring_batch_dev");
+}
+
+void df2_attention_batch(const float* q, const Df2RingBatch* rb_dev, const float* kblk, const float* vblk,
+                         const int32_t* anchor_pos, const int32_t* epochs, int n_slots, int ring_slots, int window,
+                         float* part_batch, void* xq, float* xd, void* stream, int nh, int nkv) {
+    if (n_slots <= 0) return;
+    const int n_grp = nh / 4;
+    const size_t part_stride = (size_t) kDf2MaxChunks * (size_t) n_grp * 32u * 130u;
+    cudaStream_t st = (cudaStream_t) stream;
+    attn_part_tc_batch_kernel<<<dim3((unsigned) n_grp, (unsigned) kDf2MaxChunks, (unsigned) n_slots), 128, 0, st>>>(
+        q, rb_dev, kblk, vblk, anchor_pos, epochs, ring_slots, window, part_batch, part_stride, g_attn_variant, nh, nkv);
+    check("attn_part_tc_batch");
+    attn_merge_batch_kernel<<<dim3((unsigned) (n_grp * 32), (unsigned) n_slots), HD, 0, st>>>(
+        part_batch, part_stride, static_cast<int8_t*>(xq), xd, nh);
+    check("attn_merge_batch");
 }
 
 void df2_gather_draft_rows(const float* fn, float* dst, int n_slots, int ndraft_per_slot, int H, void* stream) {

@@ -4708,7 +4708,7 @@ void qsa_block_scores_fp8(const uint8_t* pooled_fp8, const uint16_t* pooled_scal
         std::exit(1);
     }
     const int64_t nblk = (active_blocks > 0 && active_blocks < max_blocks) ? active_blocks : max_blocks;
-    if (nq >= 8 && nblk >= 8192 &&
+    if (nq >= 4 && nblk >= 8192 &&
         qsa_block_scores_fp8_tc(pooled_fp8, pooled_scale, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks)) {
         return;
     }
@@ -4730,7 +4730,7 @@ bool qsa_block_scores_fp8_tc(const uint8_t* pooled_fp8, const uint16_t* pooled_s
     return false;
 #else
     if (nq <= 0) return true;
-    if (s.idx_n_head != IDX_HEADS || s.idx_dim != IDX_DIM || s.idx_block != R || nq < 8) return false;
+    if (s.idx_n_head != IDX_HEADS || s.idx_dim != IDX_DIM || s.idx_block != R || nq < 4) return false;
     static int cc[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
