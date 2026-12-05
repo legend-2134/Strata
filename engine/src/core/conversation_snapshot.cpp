@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace strata::core {
 namespace {
@@ -34,6 +35,108 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 inline bool fp8_idx_state(const QsaState& st) {
     return st.idx_pooled == nullptr && st.idx_pooled_fp8 != nullptr && st.idx_pooled_scale != nullptr;
+}
+
+inline bool excl_cold_state(const QsaState& st) {
+    return st.kv_mode == 1 && st.map.n_cold > 0 && st.map.page_table != nullptr && st.map.cold_table != nullptr;
+}
+
+bool transfer(void* dst, const void* src, size_t n, std::string& error);
+
+bool read_excl_tables(const QsaState& st, int64_t n_active, std::vector<int32_t>& h_pt,
+                      std::vector<int32_t>& h_ct, std::string& error) {
+    h_pt.resize((size_t) n_active);
+    h_ct.resize((size_t) n_active);
+    if (n_active <= 0) return true;
+    const size_t bytes = (size_t) n_active * sizeof(int32_t);
+    if (!transfer(h_pt.data(), st.map.page_table, bytes, error)) return false;
+    if (!transfer(h_ct.data(), st.map.cold_table, bytes, error)) return false;
+    return true;
+}
+
+bool save_excl_pool(ConversationBuffer& dst, const void* vram_base, const void* cold_base,
+                    const std::vector<int32_t>& h_pt, const std::vector<int32_t>& h_ct,
+                    size_t total_bytes, std::string& error) {
+    dst.resize(total_bytes);
+    const int64_t n_active = (int64_t) h_pt.size();
+    if (total_bytes == 0 || n_active <= 0) return true;
+    const size_t pb = total_bytes / (size_t) n_active;
+    int64_t b = 0;
+    while (b < n_active) {
+        const int32_t s0 = h_pt[(size_t) b];
+        const int32_t c0 = h_ct[(size_t) b];
+        int64_t run = 1;
+        if (s0 >= 0) {
+            while (b + run < n_active && h_pt[(size_t) (b + run)] == s0 + (int32_t) run) ++run;
+            const uint8_t* src_p = static_cast<const uint8_t*>(vram_base) + (size_t) s0 * pb;
+            if (!dst.visit((size_t) b * pb, (size_t) run * pb, [&](uint8_t* p, size_t n, size_t at) {
+                    return transfer(p, src_p + (at - (size_t) b * pb), n, error);
+                })) return false;
+        } else if (c0 >= 0) {
+            while (b + run < n_active && h_pt[(size_t) (b + run)] < 0 && h_ct[(size_t) (b + run)] == c0 + (int32_t) run) ++run;
+            const uint8_t* src_p = static_cast<const uint8_t*>(cold_base) + (size_t) c0 * pb;
+            if (!dst.visit((size_t) b * pb, (size_t) run * pb, [&](uint8_t* p, size_t n, size_t at) {
+                    return transfer(p, src_p + (at - (size_t) b * pb), n, error);
+                })) return false;
+        } else {
+            while (b + run < n_active && h_pt[(size_t) (b + run)] < 0 && h_ct[(size_t) (b + run)] < 0) ++run;
+            if (!dst.visit((size_t) b * pb, (size_t) run * pb, [&](uint8_t* p, size_t n, size_t) {
+                    std::memset(p, 0, n);
+                    return true;
+                })) return false;
+        }
+        b += run;
+    }
+    return true;
+}
+
+bool restore_excl_pool(const ConversationBuffer& src, void* vram_base, void* cold_base,
+                       const std::vector<int32_t>& h_pt, const std::vector<int32_t>& h_ct,
+                       size_t total_bytes, std::string& error) {
+    const int64_t n_active = (int64_t) h_pt.size();
+    if (total_bytes == 0 || n_active <= 0) return true;
+    const size_t pb = total_bytes / (size_t) n_active;
+    int64_t b = 0;
+    while (b < n_active) {
+        const int32_t s0 = h_pt[(size_t) b];
+        const int32_t c0 = h_ct[(size_t) b];
+        int64_t run = 1;
+        if (s0 >= 0) {
+            while (b + run < n_active && h_pt[(size_t) (b + run)] == s0 + (int32_t) run) ++run;
+            uint8_t* dst_p = static_cast<uint8_t*>(vram_base) + (size_t) s0 * pb;
+            if (!src.visit((size_t) b * pb, (size_t) run * pb, [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(dst_p + (at - (size_t) b * pb), p, n, error);
+                })) return false;
+        } else if (c0 >= 0) {
+            while (b + run < n_active && h_pt[(size_t) (b + run)] < 0 && h_ct[(size_t) (b + run)] == c0 + (int32_t) run) ++run;
+            uint8_t* dst_p = static_cast<uint8_t*>(cold_base) + (size_t) c0 * pb;
+            if (!src.visit((size_t) b * pb, (size_t) run * pb, [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(dst_p + (at - (size_t) b * pb), p, n, error);
+                })) return false;
+        } else {
+            while (b + run < n_active && h_pt[(size_t) (b + run)] < 0 && h_ct[(size_t) (b + run)] < 0) ++run;
+        }
+        b += run;
+    }
+    return true;
+}
+
+bool prepare_excl_restore(const QsaState& st, const ModelGeometry& g, int64_t upto, int64_t n_active,
+                          std::vector<int32_t>& h_pt, std::vector<int32_t>& h_ct, std::string& error) {
+    strata::kernels::kv_stream_reset(st.map, nullptr);
+    if (upto > 0) {
+        auto sh = strata::kernels::qsa_real_shapes();
+        sh.n_head_kv = g.n_head_kv;
+        sh.head_dim = g.head_dim;
+        strata::kernels::kv_stream_ensure_append_range(
+            st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), 0, upto, sh, nullptr);
+    }
+    const cudaError_t se = cudaDeviceSynchronize();
+    if (se != cudaSuccess) {
+        error = std::string("conversation snapshot excl restore map: ") + cudaGetErrorString(se);
+        return false;
+    }
+    return read_excl_tables(st, n_active, h_pt, h_ct, error);
 }
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
@@ -315,11 +418,19 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
     const auto src = pools(st);
+    const auto vram_src = pools(st, true);
+    const bool excl = excl_cold_state(st);
+    std::vector<int32_t> excl_pt, excl_ct;
+    if (excl && !read_excl_tables(st, l.cells / l.page_size, excl_pt, excl_ct, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
-    image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
+    image.dev_tag = (!excl && park_async().slot != nullptr) ? vram_kv().next_tag++ : 0;
     for (size_t i = 0; i < dst.size(); ++i) {
+        if (i < 4 && excl) {
+            if (!save_excl_pool(*dst[i], vram_src[i], src[i], excl_pt, excl_ct, sizes[i], error)) return false;
+            continue;
+        }
         if (i == 4 && fp8_idx_state(st)) {
             dst[4]->resize(sizes[4]);
             if (sizes[4] > 0) {
@@ -561,7 +672,15 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         return refresh_residency(st, g, upto, error);
     }
     if (slot != nullptr) { slot = nullptr; conversation_park_join(); }
+    const bool excl = excl_cold_state(st);
+    const auto vram_dst = pools(st, true);
+    std::vector<int32_t> excl_pt, excl_ct;
+    if (excl && !prepare_excl_restore(st, g, upto, image.cells / image.page_size, excl_pt, excl_ct, error)) return false;
     for (size_t i = 0; i < src.size(); ++i) {
+        if (i < 4 && excl) {
+            if (!restore_excl_pool(*src[i], vram_dst[i], dst[i], excl_pt, excl_ct, sizes[i], error)) return false;
+            continue;
+        }
         if (i == 4 && fp8_idx_state(st)) {
             if (sizes[4] > 0) {
                 const size_t fp8_b = (size_t) image.pooled_rows * (size_t) g.idx_key_dim;
@@ -579,7 +698,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     }
-    return refresh_residency(st, g, upto, error);
+    return excl ? true : refresh_residency(st, g, upto, error);
 }
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -607,7 +726,15 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         return refresh_residency(st, g, upto, error);
     }
     if (slot != nullptr) { slot = nullptr; conversation_park_join(); }
+    const bool excl = excl_cold_state(st);
+    const auto vram_dst = pools(st, true);
+    std::vector<int32_t> excl_pt, excl_ct;
+    if (excl && !prepare_excl_restore(st, g, upto, l.cells / l.page_size, excl_pt, excl_ct, error)) return false;
     for (size_t i = 0; i < src.size(); ++i) {
+        if (i < 4 && excl) {
+            if (!restore_excl_pool(*src[i], vram_dst[i], dst[i], excl_pt, excl_ct, sizes[i], error)) return false;
+            continue;
+        }
         if (i == 4 && fp8_idx_state(st)) {
             if (l.pooled_rows > 0) {
                 const size_t cap_fp8 = (size_t) image.pooled_rows * (size_t) g.idx_key_dim;
@@ -626,7 +753,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     }
-    return refresh_residency(st, g, upto, error);
+    return excl ? true : refresh_residency(st, g, upto, error);
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
@@ -646,14 +773,41 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     s.page_size = l.page_size; s.pooled_rows = l.pooled_rows; s.idx_dim = g.idx_key_dim;
     s.sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const auto src = pools(st);
+    const auto vram_src = pools(st, true);
     const auto sizes = s.sizes;
+    const bool excl = excl_cold_state(st);
+    auto excl_pt = std::make_shared<std::vector<int32_t>>();
+    auto excl_ct = std::make_shared<std::vector<int32_t>>();
+    const int64_t n_active = l.cells / l.page_size;
+    if (excl && !read_excl_tables(st, n_active, *excl_pt, *excl_ct, error)) return false;
     const bool fp8_idx = fp8_idx_state(st);
     const void* fp8_ptr = st.idx_pooled_fp8;
     const void* sc_ptr = st.idx_pooled_scale;
     const size_t fp8_b = fp8_idx ? (size_t) l.pooled_rows * (size_t) g.idx_key_dim : 0;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, fp8_idx, fp8_ptr, sc_ptr, fp8_b, why](size_t part, size_t offset, void* dst, size_t n) {
+    s.read = [src, vram_src, sizes, excl, excl_pt, excl_ct, n_active, fp8_idx, fp8_ptr, sc_ptr, fp8_b, why](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+        if (part < 4 && excl && n > 0 && n_active > 0) {
+            const size_t pb = sizes[part] / (size_t) n_active;
+            size_t done = 0;
+            while (done < n) {
+                const size_t cur = offset + done;
+                const size_t b = cur / pb;
+                const size_t in_b = cur % pb;
+                const size_t take = std::min(n - done, pb - in_b);
+                const int32_t sv = (*excl_pt)[b];
+                const int32_t cv = (*excl_ct)[b];
+                if (sv >= 0) {
+                    if (!transfer(static_cast<uint8_t*>(dst) + done, static_cast<const uint8_t*>(vram_src[part]) + (size_t) sv * pb + in_b, take, *why)) return false;
+                } else if (cv >= 0) {
+                    if (!transfer(static_cast<uint8_t*>(dst) + done, static_cast<const uint8_t*>(src[part]) + (size_t) cv * pb + in_b, take, *why)) return false;
+                } else {
+                    std::memset(static_cast<uint8_t*>(dst) + done, 0, take);
+                }
+                done += take;
+            }
+            return true;
+        }
         if (part == 4 && fp8_idx) {
             size_t done = 0;
             if (offset < fp8_b) {
