@@ -269,6 +269,186 @@ __global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long lo
     hist[c * 3 + 2] = seq[2];
 }
 
+// ================================ PHASE 3: BRANCH-SAFE TREE GDN KERNELS ================================
+__global__ void __launch_bounds__(S) gdn_conv_l2_tree_kernel(const float* __restrict__ hist,
+                                                             const float* __restrict__ qkv,
+                                                             const float* __restrict__ w, float* __restrict__ h,
+                                                             int C, int qk_heads, float eps,
+                                                             const TreeGdnMeta* __restrict__ meta) {
+    __shared__ float part[S / 32];
+    const int t = blockIdx.y;
+    if (t >= meta->n_nodes) return;
+    const int bx = blockIdx.x;
+    const int c = bx * S + threadIdx.x;
+    float win[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int a = meta->conv_anc[t * 3 + j];
+        win[j] = a >= 0 ? qkv[(size_t) a * C + c] : hist[c * 3 + (-(a + 1))];
+    }
+    const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
+    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    float y = sum / (1.0f + __expf(-sum));
+    if (bx < qk_heads) {
+        float sq = y * y;
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
+        __syncthreads();
+        const float ss = part[0] + part[1] + part[2] + part[3];
+        y *= rsqrtf(ss + eps);
+    }
+    h[(size_t) t * C + c] = y;
+}
+
+// Single-launch DFS register-resident FP32 GDN tree recurrence (128 CTAs for h_v=32, 32 columns/CTA).
+// Loads persistent `state` ONCE; walks `meta->dfs_node[0..n_nodes-1]`; checkpoints ONLY branching parents
+// into L2-hot shared 1-layer FP32 scratch `tree_S` (zero cross-CTA sync, bit-identical FP32 fmaf order!).
+__global__ void __launch_bounds__(32 * RG) gdn_step_split_tree_kernel(const float* __restrict__ state,
+                                                                      float* __restrict__ tree_S,
+                                                                      const float* __restrict__ hbuf, int C,
+                                                                      const float* __restrict__ gate,
+                                                                      const float* __restrict__ beta,
+                                                                      float* __restrict__ y, int h_k, int h_v,
+                                                                      const TreeGdnMeta* __restrict__ meta) {
+    __shared__ float sk[S], sq[S];
+    __shared__ float red[RG][32];
+    const int head = blockIdx.x;
+    const int cg = blockIdx.y;            // 0..3 (32 columns per CTA)
+    const int lc = threadIdx.x;           // 0..31
+    const int col = cg * 32 + lc;
+    const int rg = threadIdx.y;           // 0..3
+    const int tid = rg * 32 + lc;         // 0..127
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const int n_nodes = meta->n_nodes;
+    if (n_nodes <= 0) return;
+
+    float s[RPG];
+    const float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+
+    // Coalesced per-(slot, head, cg, rg, r, lc) layout in shared 1-layer tree_S:
+    // stride per slot = h_v * S * S floats.
+    const size_t slot_stride = (size_t) h_v * S * S;
+    const size_t cta_off = (((size_t) head * 4 + (size_t) cg) * RG + (size_t) rg) * (RPG * 32) + (size_t) lc;
+
+    for (int step = 0; step < n_nodes; ++step) {
+        const int rslot = meta->dfs_reload_slot[step];
+        if (rslot >= 0) {
+            const float* sp = tree_S + (size_t) rslot * slot_stride + cta_off;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = sp[(size_t) r * 32];
+        }
+        const int u = meta->dfs_node[step];
+        const float* ht = hbuf + (size_t) u * C;
+        __syncthreads();
+        sk[tid] = ht[qk + qh * S + tid];
+        sq[tid] = ht[qh * S + tid];
+        __syncthreads();
+        const float g = __expf(gate[(size_t) u * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][lc] = kv;
+        __syncthreads();
+        const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) u * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        __syncthreads();
+        red[rg][lc] = o;
+        __syncthreads();
+        if (rg == 0) {
+            y[(size_t) u * value_dim + head * S + col] =
+                (red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc]) * rsqrtf((float) S);
+        }
+        const int sslot = meta->dfs_save_slot[step];
+        if (sslot >= 0) {
+            float* sp = tree_S + (size_t) sslot * slot_stride + cta_off;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) sp[(size_t) r * 32] = s[r];
+        }
+    }
+}
+
+__global__ void gdn_conv_commit_tree_layers_kernel(float* __restrict__ hist0, long long hist_stride,
+                                                   const float* __restrict__ qkv0, long long qkv_stride,
+                                                   int C, const TreeCommitMeta* __restrict__ commit) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int n = commit->n_keep;
+    if (n <= 0) return;
+    float* hist = hist0 + (long long) blockIdx.y * hist_stride;
+    const float* qkv = qkv0 + (long long) blockIdx.y * qkv_stride;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;
+        if (src < 3) {
+            seq[j] = hist[c * 3 + src];
+        } else {
+            const int node = commit->nodes[src - 3];
+            seq[j] = qkv[(size_t) node * C + c];
+        }
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_step_commit_tree_layers_kernel(
+    float* __restrict__ state0, long long state_stride, const float* __restrict__ hbuf0, long long h_stride,
+    int C, const float* __restrict__ gate0, const float* __restrict__ beta0, long long gb_stride,
+    int h_k, int h_v, const TreeCommitMeta* __restrict__ commit) {
+    const int n = commit->n_keep;
+    if (n <= 0) return;
+    const long long z = blockIdx.z;
+    float* state = state0 + z * state_stride;
+    const float* hbuf = hbuf0 + z * h_stride;
+    const float* gate = gate0 + z * gb_stride;
+    const float* beta = beta0 + z * gb_stride;
+    __shared__ float sk[S];
+    __shared__ float red[RG][32];
+    const int head = blockIdx.x;
+    const int col_local = threadIdx.x;
+    const int col = blockIdx.y * 32 + col_local;
+    const int rg = threadIdx.y;
+    const int tid = rg * 32 + col_local;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int t = 0; t < n; ++t) {
+        const int u = commit->nodes[t];
+        const float* ht = hbuf + (size_t) u * C;
+        __syncthreads();
+        sk[tid] = ht[qk + qh * S + tid];
+        __syncthreads();
+        const float g = __expf(gate[(size_t) u * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][col_local] = kv;
+        __syncthreads();
+        const float kv_col = red[0][col_local] + red[1][col_local] + red[2][col_local] + red[3][col_local];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) u * h_v + head];
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+}
+
 __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                      const float* __restrict__ gate, const float* __restrict__ beta,
                                                      int h_k, int h_v, int n) {
@@ -1367,6 +1547,53 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
     }
     check("gdn_step_norm_multi");
+}
+
+void gdn_conv_l2_tree(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                      int qk_heads, float eps, int max_t, const TreeGdnMeta* meta_dev, void* stream) {
+    if (!history || !qkv || !conv_w || !h || !meta_dev || channels % S != 0 || max_t < 1 || max_t > kTreeMaxNodes) {
+        std::fprintf(stderr, "gdn_conv_l2_tree: invalid arguments\n");
+        std::exit(1);
+    }
+    gdn_conv_l2_tree_kernel<<<dim3((unsigned) (channels / S), (unsigned) max_t), S, 0, (cudaStream_t) stream>>>(
+        history, qkv, conv_w, h, channels, qk_heads, eps, meta_dev);
+    check("gdn_conv_l2_tree");
+}
+
+void gdn_step_norm_tree(const float* state, float* tree_state_scratch, const float* h, int conv_channels,
+                        const float* gate, const float* beta, const float* z, const float* gamma, float eps,
+                        float* y, int h_k, int h_v, int max_t, const TreeGdnMeta* meta_dev, void* stream) {
+    if (!state || !tree_state_scratch || !h || !gate || !beta || !z || !gamma || !y || !meta_dev ||
+        h_k <= 0 || h_v % h_k || max_t < 1 || max_t > kTreeMaxNodes) {
+        std::fprintf(stderr, "gdn_step_norm_tree: invalid arguments\n");
+        std::exit(1);
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_step_split_tree_kernel<<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, st>>>(
+        state, tree_state_scratch, h, conv_channels, gate, beta, y, h_k, h_v, meta_dev);
+    check("gdn_step_split_tree");
+    gdn_out_norm_kernel<false><<<dim3((unsigned) h_v, (unsigned) max_t), dim3(S, RG), 0, st>>>(
+        z, gamma, eps, y, h_v, max_t, &meta_dev->n_nodes, 0, nullptr);
+    check("gdn_out_norm_tree");
+}
+
+void gdn_commit_tree_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                            const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                            int conv_channels, int h_k, int h_v, int n_layers, const TreeCommitMeta* commit_dev,
+                            void* stream) {
+    if (n_layers <= 0) return;
+    if (!state || !qkv || !h || !gate || !beta || !commit_dev || h_k <= 0 || h_v % h_k) {
+        std::fprintf(stderr, "gdn_commit_tree_layers: invalid arguments\n");
+        std::exit(1);
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_conv_commit_tree_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
+        state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, commit_dev);
+    check("gdn_conv_commit_tree_layers");
+    gdn_step_commit_tree_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+        state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
+        h_k, h_v, commit_dev);
+    check("gdn_step_commit_tree_layers");
 }
 
 namespace {

@@ -28,6 +28,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/tree_spec.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -228,6 +229,21 @@ public:
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
+
+    /// Phase 3: Branch-safe tree verification over `n_nodes` (1..kTreeMaxNodes) topologically sorted tree nodes
+    /// (`parent[0] = -1`, `0 <= parent[i] < i`). Maps `n_nodes` onto static full-step CUDA Graph buckets
+    /// `B in {1, 8, 12, 16}` (for `n_nodes == 1`, delegates to the self-committing T=1 graph).
+    /// `out[t]` receives the greedy argmax token after node `t`; full FP32 logits stay accessible via `copy_logits(t, ...)`.
+    bool run_tree(int n_nodes, const int32_t* tokens, const int32_t* parent, int64_t pos0,
+                  PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Phase 3: Single fused post-verify commit of the accepted root-to-leaf path `accepted_nodes[0..n_keep-1]`
+    /// (with `accepted_nodes[0] == 0`) across 30x GDN, 10x QSA Q4 KV + FP8 Indexer, and blk.1 PLE.
+    bool commit_tree(const int32_t* accepted_nodes, int n_keep, std::string& err);
+    /// Phase 3: Gather DFlash2 taps strictly at `accepted_nodes[0..n_keep-1]` in root-to-leaf order into `landing`.
+    bool gather_tree_taps(float* landing, int landing_device, const int32_t* accepted_nodes, int n_keep,
+                          cudaStream_t wait_stream, std::string& err);
+    /// Pre-capture static tree buckets B in {8, 12, 16} + tree commit graph.
+    bool prepare_tree(std::string& err);
 
     /// Is the last window's state change still undone (only `commit` / `pl_commit_async` advances it)?  False for a one-token
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
@@ -643,6 +659,32 @@ private:
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
+    // Phase 3: Branch-safe tree speculation static CUDA graphs & scratch (lazily allocated on first run_tree)
+    struct TreeMetaPack {
+        strata::kernels::TreeGdnMeta gdn;
+        strata::kernels::TreePleMeta ple;
+        strata::kernels::TreeQsaMeta qsa;
+    };
+    bool tree_rec_ = false;
+    bool last_tree_ = false;
+    int last_tree_bucket_ = 0;
+    float* tree_gdn_state_ = nullptr;         ///< shared 1-layer FP32 GDN branch-checkpoint arena (32 MiB for HV=32)
+    float* tree_ple_norm_ = nullptr;          ///< blk.1 PLE normalized conv inputs [16][HC*N] (0.5 MiB)
+    uint8_t* tree_k_q4_L_ = nullptr;          ///< per-QSA-layer candidate Q4 K scratch [nQ][16][NKV][144 B]
+    uint8_t* tree_v_q4_L_ = nullptr;          ///< per-QSA-layer candidate Q4 V scratch [nQ][16][NKV][144 B]
+    int64_t tree_kv_stride_ = 0;              ///< bytes per QSA layer in tree_k_q4_L_ / tree_v_q4_L_
+    TreeMetaPack* h_tree_meta_ = nullptr;
+    TreeMetaPack* m_tree_meta_ = nullptr;
+    TreeMetaPack* d_tree_meta_ = nullptr;
+    strata::kernels::TreeCommitMeta* h_tree_commit_ = nullptr;
+    strata::kernels::TreeCommitMeta* m_tree_commit_ = nullptr;
+    strata::kernels::TreeCommitMeta* d_tree_commit_ = nullptr;
+    cudaGraphExec_t tree_exec_[strata::kernels::kTreeMaxNodes + 1] = {};
+    cudaGraphExec_t tree_commit_exec_ = nullptr;
+    bool ensure_tree_buffers(std::string& err);
+    bool capture_tree(int B, std::string& err);
+    bool capture_tree_commit(std::string& err);
+    void stage_tree_inputs(int B, int n_nodes, const int32_t* tokens, const int32_t* parent, int64_t pos0);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;

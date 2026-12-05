@@ -1,6 +1,7 @@
 #pragma once
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/tree_spec.hpp"
 
 namespace strata::kernels {
 
@@ -67,5 +68,30 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream);
+
+/// Batch windows: append up to 16 contiguous slot-groups of one QSA layer in a single launch (1 CTA per group).
+struct QsaIndexerGroups {
+    static constexpr int kMax = 16;
+    int first[kMax] = {};
+    int count[kMax] = {};
+    float* tail[kMax] = {};
+    float* dead[kMax] = {};
+    float* pooled[kMax] = {};
+    int32_t* block_pos[kMax] = {};
+    uint8_t* pooled_fp8[kMax] = {};
+    uint16_t* pooled_scale[kMax] = {};
+    int n = 0;
+};
+void native_qsa_indexer_append_groups(const float* raw, const int32_t* relative_pos_device, int pos_stride,
+                                      int32_t pos_base, const float* gamma, float epsilon,
+                                      const QsaIndexerGroups& groups, const QsaShapes& shapes,
+                                      int64_t max_cells, const RopeScaling& scaling, void* stream);
+
+/// Phase 3: Single-launch post-verify QSA FP8 Indexer commit across all `n_layers` QSA layers along
+/// `commit_dev->nodes[0..n_keep-1]` at logical positions `commit_dev->pos[0..n_keep-1]`.
+void native_qsa_indexer_commit_tree_layers(const float* raw0, int64_t raw_stride,
+                                           const TreeCommitMeta* commit_dev, int32_t pos_base, float epsilon,
+                                           const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
+                                           int64_t max_cells, const RopeScaling& scaling, void* stream);
 
 } // namespace strata::kernels

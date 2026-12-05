@@ -100,6 +100,17 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
 void kv_stream_ensure_append_steps(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                                    const int32_t* steps, int step_stride, int n_steps, const QsaShapes& s,
                                    void* stream);
+struct KvStreamEnsureGroups {
+    static constexpr int kMax = 8;
+    KvStreamMap m[kMax] = {};
+    QsaAttnPools slots[kMax] = {};
+    KvHostPools host[kMax] = {};
+    int first[kMax] = {};
+    int count[kMax] = {};
+    int n = 0;
+};
+void kv_stream_ensure_append_groups(const KvStreamEnsureGroups& g, int fmt, const int32_t* steps, int step_stride,
+                                    const QsaShapes& s, void* stream);
 void kv_stream_ensure_append_range(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                                    int64_t pos0, int64_t n_tokens, const QsaShapes& s, void* stream);
 

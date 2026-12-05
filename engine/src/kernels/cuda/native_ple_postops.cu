@@ -172,6 +172,52 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
     const float activation = sum / (1.0f + expf(-sum));
     hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
 }
+// Phase 3: Branch-safe dilated conv (taps -9, -6, -3, 0 along each tree node's exact ancestor chain).
+// Persistent `history` is READ-ONLY during verify; committed post-sampling by history_tree_commit_kernel.
+__global__ void conv_residual_tree_kernel(const float* __restrict__ history, const float* __restrict__ normalized,
+                                          const uint16_t* __restrict__ weights, float* __restrict__ hidden,
+                                          const float* __restrict__ gated, const TreePleMeta* __restrict__ meta, int T) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= size_t(T) * D) return;
+    const int t = int(i / D), c = int(i % D);
+    if (t >= meta->n_nodes) return;
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float x;
+        if (k == 3) {
+            x = normalized[size_t(t) * D + c];
+        } else {
+            const int tap = meta->tap_anc[t * 3 + k];
+            x = tap >= 0 ? normalized[size_t(tap) * D + c] : history[size_t(c) * HISTORY + (-(tap + 1))];
+        }
+        const float wk = __half2float(__ushort_as_half(weights[c * 4 + k]));
+        const float term = __fmul_rn(x, wk);
+        sum = k == 0 ? term : __fadd_rn(sum, term);
+    }
+    const float activation = sum / (1.0f + expf(-sum));
+    hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
+}
+__global__ void history_tree_commit_kernel(float* __restrict__ history, const float* __restrict__ normalized,
+                                           const TreeCommitMeta* __restrict__ commit) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D) return;
+    const int n_keep = commit->n_keep;
+    if (n_keep <= 0) return;
+    float h0[HISTORY];
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) h0[r] = history[size_t(c) * HISTORY + r];
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) {
+        const int p = r + n_keep - HISTORY;
+        if (p >= 0) {
+            const int node = commit->nodes[p];
+            history[size_t(c) * HISTORY + r] = normalized[size_t(node) * D + c];
+        } else {
+            history[size_t(c) * HISTORY + r] = h0[r + n_keep];
+        }
+    }
+}
 // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
 __global__ void history_batch_kernel(float* history, const float* normalized, int T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -286,6 +332,29 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
+    launch_check();
+}
+
+void native_ple_postops_tree(float* key, float* hidden, const float* value, const float* history, const PleWeights& w,
+                             float* norm_out, float* gated, float* gate, const TreePleMeta* meta_dev, int T, void* stream) {
+    if (!stream || T <= 0 || T > kTreeMaxNodes || !key || !hidden || !value || !history || !norm_out || !gated || !gate || !meta_dev)
+        throw std::invalid_argument("native PLE postops tree: invalid args");
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned rows = unsigned(T) * H;
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, norm_out, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, norm_out, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, norm_out, N, NG_RMS_EPS);
+    conv_residual_tree_kernel<<<blocks, 256, 0, st>>>(history, norm_out, w.conv1d_f16, hidden, gated, meta_dev, T);
+    launch_check();
+}
+
+void native_ple_history_commit_tree(float* history, const float* norm_out, const TreeCommitMeta* commit_dev, void* stream) {
+    if (!stream || !history || !norm_out || !commit_dev)
+        throw std::invalid_argument("native PLE history commit tree: invalid args");
+    history_tree_commit_kernel<<<D / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(history, norm_out, commit_dev);
     launch_check();
 }
 } // namespace strata::kernels

@@ -779,6 +779,17 @@ Verifier::~Verifier() {
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    for (auto& e : tree_exec_)
+        if (e) cudaGraphExecDestroy(e);
+    if (tree_commit_exec_) cudaGraphExecDestroy(tree_commit_exec_);
+    if (tree_gdn_state_) cudaFree(tree_gdn_state_);
+    if (tree_ple_norm_) cudaFree(tree_ple_norm_);
+    if (tree_k_q4_L_) cudaFree(tree_k_q4_L_);
+    if (tree_v_q4_L_) cudaFree(tree_v_q4_L_);
+    if (d_tree_meta_) cudaFree(d_tree_meta_);
+    if (d_tree_commit_) cudaFree(d_tree_commit_);
+    if (h_tree_meta_) cudaFreeHost(h_tree_meta_);
+    if (h_tree_commit_) cudaFreeHost(h_tree_commit_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
@@ -1547,9 +1558,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     // a batch window is one group; a window past kVerifyMaxT tokens is always two (--lookup-max-t: each group holds
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
-    const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ ? 2 : 1;
+    const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
+    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !tree_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -1690,6 +1701,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
+    if (tree_rec_) {
+        copy_i32_from_mapped(reinterpret_cast<int32_t*>(d_tree_meta_),
+                             reinterpret_cast<const int32_t*>(m_tree_meta_),
+                             (int64_t) (sizeof(TreeMetaPack) / sizeof(int32_t)), cs);
+    }
     const bool ple_zc = ple_on && ple_zc_dev_ != nullptr && ss.ple.table != nullptr;
     if (ple_zc) {
         copy_i32_from_mapped(ple_prev_d_, m_ple_prev_, (int64_t) T * 2, cs);
@@ -1830,11 +1846,44 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const char* e = std::getenv("STRATA_DF_PLE");
                 return e != nullptr && std::atoi(e) != 0;
             }();
-            const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
+            const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_ && !tree_rec_;
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
             const bool multi_write = !ple_post && dec_batch && !g_no_multi_gr && n > 1;
             if (multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
-            if (ple_post) {
+            if (tree_rec_) {
+                float* key_buf = nullptr;
+                const float* val_buf = nullptr;
+                if (ple_batch_kv) {
+                    key_buf = xn_ + (size_t) tb * HC * N;
+                    val_buf = z_ + (size_t) tb * N;
+                } else {
+                    if (!batched) {
+                        if (pw.key_bf16 != nullptr)
+                            bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * NG_HC_DIM,
+                                                      NG_HC_DIM, N, NG_HC_DIM, n, cs);
+                        else if (!strata::kernels::sm86_try_dense_f32(pw.key_native_data, ple_ + tb * N,
+                                                                      ple_key_ + (size_t) tb * NG_HC_DIM,
+                                                                      (int) N, NG_HC_DIM, n, cs)) {
+                            native_quantize_q8_1(ple_ + tb * N, xq_, (int) N, n, cs);
+                            native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
+                                        (int) N, NG_HC_DIM, n, cs);
+                        }
+                        bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.value_bf16, ple_val_ + tb * N, N, N, N, n, cs);
+                    }
+                    key_buf = ple_key_ + (size_t) tb * NG_HC_DIM;
+                    val_buf = ple_val_ + tb * N;
+                }
+                if (!multi_write) {
+                    for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                }
+                try {
+                    native_ple_postops_tree(key_buf, Rt(tb), val_buf, ss.ple.hist, ss.ple.w,
+                                            tree_ple_norm_, hit_out_, lo_, &d_tree_meta_->ple, n, cs);
+                } catch (const std::exception& e) {
+                    err = std::string("verify PLE tree: ") + e.what();
+                    return false;
+                }
+            } else if (ple_post) {
                 float* qn = parts_ + (size_t) tb * K * N;           // n x 10240 (K * N = 25600 per row)
                 float* gated = hit_out_ + (size_t) tb * K * N;      // n x 10240
                 float* pgate = lo_ + (size_t) tb * g.hc_lr;         // n x 4
@@ -2019,7 +2068,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                     df_side_[1]);
                 }
-                const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem_gdn;   // the side mixer computes the gates on its branch
+                const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !tree_rec_ && !prof_on_ && !sidem_gdn;   // the side mixer computes the gates on its branch
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem_gdn, (long) side_proj, (long) br);
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
                 if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
@@ -2049,7 +2098,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         batch_gdn_ok = true;
                     }
                 }
-                if (batch_rec_ && batch_gdn_ok) {
+                if (tree_rec_) {
+                    strata::kernels::gdn_conv_l2_tree(conv, qkv, (const float*) wc->data, hb, (int) C,
+                                                      (int) (2 * HK), EPS, n, &d_tree_meta_->gdn, cs);
+                } else if (batch_rec_ && batch_gdn_ok) {
                     strata::kernels::gdn_conv_l2_groups(gdn_cg, qkv, (const float*) wc->data, hb, (int) C,
                                                         (int) (2 * HK), EPS, keep_rows, cs);
                 } else
@@ -2099,7 +2151,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // When p2_gdn_out is true, wout reads FP32 y_ directly -> skip global xq_ writeback inside GDN recurrence!
                 const bool want_gdn_qfuse = !p2_gdn_out && g_qfuse();
                 const bool batch_gdn_qfuse = batch_rec_ && batch_gdn_ok && want_gdn_qfuse && tb == 0;
-                if (batch_rec_ && batch_gdn_ok) {
+                if (tree_rec_) {
+                    strata::kernels::gdn_step_norm_tree(state, tree_gdn_state_, hb, (int) C, gate, beta, z_,
+                                                        (const float*) wnm->data, EPS, y_, (int) HK, (int) HV,
+                                                        n, &d_tree_meta_->gdn, cs);
+                } else if (batch_rec_ && batch_gdn_ok) {
                     strata::kernels::gdn_step_norm_groups(gdn_rg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                                                           y_, (int) HK, (int) HV, keep_rows, cs,
                                                           batch_gdn_qfuse ? (void*) xq_ : nullptr);
@@ -2122,7 +2178,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (p2_gdn_out) {
                     x_f32_cur = y_ + (size_t) tb * ZV;
                     il_ready = false;
-                } else if (!want_gdn_qfuse || (batch_rec_ && !batch_gdn_qfuse)) {
+                } else if (!want_gdn_qfuse || tree_rec_ || (batch_rec_ && !batch_gdn_qfuse)) {
                     quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 } else {
                     x_f32_cur = y_ + (size_t) tb * ZV;
@@ -2216,6 +2272,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ns);
                 };
                 auto idx_snap = [&](cudaStream_t ns) {
+                    if (tree_rec_) return;   // tree verify keeps persistent indexer READ-ONLY until commit_tree
                     if (batch_rec_) {   // snapshot each slot's indexer tail before its first proposed row
                         for (int t = tb; t < te && !keep_rows; ++t)
                             if (t == tb || brow_[t] != brow_[t - 1])
@@ -2225,12 +2282,55 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
                 };
                 auto idx_append = [&](cudaStream_t ns) {
+                    if (tree_rec_) return;   // tree verify keeps persistent indexer READ-ONLY until commit_tree
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                         const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
                                                    st.idx_pooled_fp8, st.idx_pooled_scale};
                         native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
                                                         n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                         rope_scaling(), ns);
+                    } else if (batch_rec_ && dec_batch && !g_no_batch_kv) {
+                        // Phase 3: single-launch batched indexer append across all active slot groups
+                        QsaIndexerGroups ig{};
+                        int64_t mc = -1;
+                        bool ok_grp = true;
+                        for (int t = tb; t < te;) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            const QsaState& sx = slot_ss(first).qsa_states[qi];
+                            if (ig.n >= QsaIndexerGroups::kMax || (mc >= 0 && sx.max_cells != mc)) { ok_grp = false; break; }
+                            mc = sx.max_cells;
+                            ig.first[ig.n] = first - tb;
+                            ig.count[ig.n] = t - first;
+                            ig.tail[ig.n] = sx.idx_tail;
+                            ig.dead[ig.n] = sx.idx_dead;
+                            ig.pooled[ig.n] = sx.idx_pooled;
+                            ig.block_pos[ig.n] = sx.idx_block_pos;
+                            ig.pooled_fp8[ig.n] = sx.idx_pooled_fp8;
+                            ig.pooled_scale[ig.n] = sx.idx_pooled_scale;
+                            ++ig.n;
+                        }
+                        if (ok_grp && ig.n > 0) {
+                            native_qsa_indexer_append_groups(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos,
+                                                             kStepCount, 0, (const float*) wikn->data, EPS, ig, s, mc,
+                                                             rope_scaling(), ns);
+                        } else {
+                            for (int t = tb; t < te;) {
+                                const int first = t;
+                                t = run_end(first, te, slot_runs && !g_no_batch_kv);
+                                const QsaState& sx = slot_ss(first).qsa_states[qi];
+                                const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos,
+                                                           sx.idx_pooled_fp8, sx.idx_pooled_scale};
+                                if (t - first > 1)
+                                    native_qsa_indexer_append_steps(idx_raw + first * ID, step_ + first * kStepCount + kStepPos,
+                                                                    kStepCount, t - first, 0, (const float*) wikn->data, EPS,
+                                                                    ib, s, sx.max_cells, rope_scaling(), ns);
+                                else
+                                    native_qsa_indexer_append(idx_raw + first * ID, step_ + first * kStepCount + kStepPos, 0,
+                                                              (const float*) wikn->data, EPS, ib, s, sx.max_cells,
+                                                              rope_scaling(), ns);
+                            }
+                        }
                     } else {
                         for (int t = tb; t < te;) {
                             const int first = t;
@@ -2261,8 +2361,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             norm_rope_s(qx, wiqn, (int) IQ, (int) ID, pos_ + t * NH, ns);
                         }
                 };
+                static const bool uva_cold_on = [] {
+                    const char* v = std::getenv("STRATA_QSA_UVA_COLD");
+                    return !(v != nullptr && v[0] == '0');
+                }();
+                auto is_uva_q4 = [&](const QsaState& sx) -> bool {
+                    return uva_cold_on && sx.kv_q4 && sx.map.n_cold > 0 && sx.host.k_q4 != nullptr && sx.host.v_q4 != nullptr;
+                };
                 bool rows_ok = batch_rec_ && g_batch_attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
-                for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
+                for (int t = tb; rows_ok && t < te; ++t) {
+                    const QsaState& sx = slot_ss(t).qsa_states[qi];
+                    rows_ok = (sx.kv_mode != 1) || is_uva_q4(sx);
+                }
                 const bool sidem_qsa = side_mixer && (!batch_rec_ || rows_ok);
                 auto idx_select = [&](cudaStream_t ns) {
                     if (batch_rec_) {
@@ -2389,7 +2499,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sidem_qsa) idx_snap(cs);
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
                 // batch's rows each have their own K/V, so that case keeps the loop)
-                if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                if (tree_rec_) {
+                    // Phase 3: Quantize candidate tree K/V into per-layer Q4 scratch (ZERO mutation of committed pages!)
+                    kv_quant_q4_tree_scratch(tree_k_q4_L_ + (size_t) qi * (size_t) tree_kv_stride_,
+                                             tree_v_q4_L_ + (size_t) qi * (size_t) tree_kv_stride_,
+                                             kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, n, s, cs);
+                } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
@@ -2416,6 +2531,56 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         for (int t = tb; t < te; ++t)
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount,
                                            kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                } else if (batch_rec_ && dec_batch && !g_no_batch_kv && (te - tb) <= strata::kernels::QsaKvAppendRows::kMax && [&]() {
+                    for (int t = tb; t < te; ++t) {
+                        const QsaState& sx = slot_ss(t).qsa_states[qi];
+                        if (!sx.kv_q4 || sx.kv_hybrid || (sx.map.n_cold <= 0 && sx.host.present())) return false;
+                    }
+                    return true;
+                }()) {
+                    // Phase 3: batched Q4 KV ensure-append + append across all active batch rows (eliminates ~240 serial launches/win)
+                    KvStreamEnsureGroups eg{};
+                    bool need_ensure = false, eg_ok = true;
+                    for (int t = tb; t < te;) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        const QsaState& sx = slot_ss(first).qsa_states[qi];
+                        if (sx.map.n_cold > 0) {
+                            need_ensure = true;
+                            if (eg.n >= KvStreamEnsureGroups::kMax) { eg_ok = false; break; }
+                            eg.m[eg.n] = sx.map;
+                            eg.slots[eg.n] = qsa_attn_pools(sx);
+                            eg.host[eg.n] = sx.host;
+                            eg.first[eg.n] = first - tb;
+                            eg.count[eg.n] = t - first;
+                            ++eg.n;
+                        }
+                    }
+                    if (need_ensure) {
+                        if (eg_ok) {
+                            kv_stream_ensure_append_groups(eg, qsa_kv_format(slot_ss(tb).qsa_states[qi]),
+                                                           step_ + tb * kStepCount, kStepCount, s, cs);
+                        } else {
+                            for (int t = tb; t < te;) {
+                                const int first = t;
+                                while (t < te && brow_[t] == brow_[first]) ++t;
+                                const QsaState& sx = slot_ss(first).qsa_states[qi];
+                                if (sx.map.n_cold > 0)
+                                    kv_stream_ensure_append_steps(sx.map, qsa_attn_pools(sx), sx.host, qsa_kv_format(sx),
+                                                                  step_ + first * kStepCount, kStepCount, t - first, s, cs);
+                            }
+                        }
+                    }
+                    QsaKvAppendRows kr{};
+                    kr.n = te - tb;
+                    for (int t = tb; t < te; ++t) {
+                        const QsaState& sx = slot_ss(t).qsa_states[qi];
+                        kr.k_q4[t - tb] = sx.k_q4;
+                        kr.v_q4[t - tb] = sx.v_q4;
+                        kr.page_table[t - tb] = sx.page_table;
+                    }
+                    kv_append_q4_rows(kr, step_ + tb * kStepCount, kStepCount,
+                                      kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, s, cs);
                 } else
                 for (int t = tb; t < te;) {
                     const int first = t;
@@ -2573,6 +2738,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);
+                if (tree_rec_) {
+                    qsa_decode_attn_tree(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                         step_ + tb * kStepCount,
+                                         tree_k_q4_L_ + (size_t) qi * (size_t) tree_kv_stride_,
+                                         tree_v_q4_L_ + (size_t) qi * (size_t) tree_kv_stride_,
+                                         &d_tree_meta_->qsa, cap_, s,
+                                         attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                         attn_ + tb * NH * HD, n, cs);
+                } else {
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
                 if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
@@ -2583,6 +2757,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                }
                 }
                 }
                 stamp(l, 13, grp);
@@ -4846,15 +5021,22 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
     if (g_batch_attn_rows || g_batch_gdn_groups) {   // #2234: which are on, and when attention cannot use its own
-        bool streamed = false;   // a slot whose KV streams (kv_mode 1) keeps the per-row attention launches
+        static const bool uva_cold_on = [] {
+            const char* v = std::getenv("STRATA_QSA_UVA_COLD");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        bool streamed_non_uva = false;   // a slot whose KV streams without UVA Q4 cold keeps per-row launches
         for (const SessionState* x : slots)
-            for (int64_t j = 0; j < x->qsa_alloc && !streamed; ++j)
-                streamed = x->qsa_states[x->qsa_ord0 + j].kv_mode == 1;
+            for (int64_t j = 0; j < x->qsa_alloc && !streamed_non_uva; ++j) {
+                const QsaState& qx = x->qsa_states[x->qsa_ord0 + j];
+                const bool uva_q4 = uva_cold_on && qx.kv_q4 && qx.map.n_cold > 0 && qx.host.k_q4 != nullptr && qx.host.v_q4 != nullptr;
+                streamed_non_uva = (qx.kv_mode == 1) && !uva_q4;
+            }
         std::fprintf(stderr, "strata verify: batch rows in one launch: attention %s (STRATA_BATCH_ATTN_ROWS), "
                      "GDN %s (STRATA_BATCH_GDN_GROUPS)%s\n", g_batch_attn_rows ? "on" : "off",
                      g_batch_gdn_groups ? "on" : "off",
-                     g_batch_attn_rows && streamed ? "; the KV streams (--kv-resident), so attention keeps one launch "
-                                                     "per row" : "");
+                     g_batch_attn_rows && streamed_non_uva ? "; the KV streams (--kv-resident), so attention keeps one launch "
+                                                             "per row" : "");
     }
     return true;
 }
@@ -6364,6 +6546,356 @@ void Verifier::absorb_stats(Verifier& o) {
         for (int i = 0; i < kProfPer; ++i) { prof_sum_[k][i] += o.prof_sum_[k][i]; o.prof_sum_[k][i] = 0; }
     prof_windows_ += o.prof_windows_;
     o.prof_windows_ = 0;
+}
+
+// ================================ PHASE 3: BRANCH-SAFE TREE VERIFICATION ================================
+
+bool Verifier::ensure_tree_buffers(std::string& err) {
+    if (tree_gdn_state_ != nullptr) return true;
+    const OnDevice on_device(device_);
+    const ModelGeometry& g = *g_;
+    using namespace strata::kernels;
+    const size_t gdn_bytes = (size_t) kTreeMaxNodes * (size_t) g.ssm_v_heads *
+                             (size_t) g.ssm_state_size * (size_t) g.ssm_state_size * sizeof(float);
+    const size_t ple_bytes = (size_t) kTreeMaxNodes * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
+    const int64_t nQ = std::max<int64_t>(g.n_qsa_layers(), 1);
+    tree_kv_stride_ = (int64_t) kTreeMaxNodes * g.n_head_kv * 144ll;
+    const size_t kv_bytes = (size_t) nQ * (size_t) tree_kv_stride_;
+    if (cudaMalloc(&tree_gdn_state_, gdn_bytes) != cudaSuccess ||
+        cudaMalloc(&tree_ple_norm_, ple_bytes) != cudaSuccess ||
+        cudaMalloc(&tree_k_q4_L_, kv_bytes) != cudaSuccess ||
+        cudaMalloc(&tree_v_q4_L_, kv_bytes) != cudaSuccess ||
+        cudaMalloc(&d_tree_meta_, sizeof(TreeMetaPack)) != cudaSuccess ||
+        cudaMalloc(&d_tree_commit_, sizeof(TreeCommitMeta)) != cudaSuccess ||
+        !mapped(sizeof(TreeMetaPack), (void**) &h_tree_meta_, (void**) &m_tree_meta_) ||
+        !mapped(sizeof(TreeCommitMeta), (void**) &h_tree_commit_, (void**) &m_tree_commit_)) {
+        err = "verify tree: failed to allocate tree scratch buffers (" +
+              std::to_string((gdn_bytes + ple_bytes + 2 * kv_bytes) / (1024 * 1024)) + " MiB)";
+        return false;
+    }
+    *h_tree_meta_ = TreeMetaPack{};
+    *h_tree_commit_ = TreeCommitMeta{};
+    std::fprintf(stderr, "strata verify: tree speculation buffers ready (GDN FP32 arena %.1f MiB, PLE %.2f MiB, QSA Q4 %.2f MiB)\n",
+                 (double) gdn_bytes / 1048576.0, (double) ple_bytes / 1048576.0, (double) (2 * kv_bytes) / 1048576.0);
+    return true;
+}
+
+bool Verifier::capture_tree(int B, std::string& err) {
+    if (B < 1 || B > strata::kernels::kTreeMaxNodes || B > max_t_) {
+        err = "verify tree: bucket " + std::to_string(B) + " out of range (max_t=" + std::to_string(max_t_) + ")";
+        return false;
+    }
+    if (tree_exec_[B] != nullptr) return true;
+    if (!ensure_tree_buffers(err)) return false;
+    const OnDevice on_device(device_);
+    const Clock::time_point t0 = Clock::now();
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "verify tree: begin capture failed";
+        return false;
+    }
+    tree_rec_ = true;
+    batch_rec_ = false;
+    sel_long_ = 0;
+    std::string rerr;
+    const bool ok = record_window(B, cs_, rerr);
+    tree_rec_ = false;
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (!ok || ce != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        err = !ok ? rerr : std::string("verify tree: end capture: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    const bool made = instantiate_evicting(tree_exec_[B], graph, {}, "verify tree instantiate: ", err, 0);
+    cudaGraphDestroy(graph);
+    if (!made) return false;
+    if (cudaGraphUpload(tree_exec_[B], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
+        (void) cudaGetLastError();
+    std::fprintf(stderr, "strata verify: captured static tree bucket W=%d in %.1f ms\n", B, ms_since(t0));
+    return true;
+}
+
+bool Verifier::capture_tree_commit(std::string& err) {
+    if (tree_commit_exec_ != nullptr) return true;
+    if (!ensure_tree_buffers(err)) return false;
+    using namespace strata::kernels;
+    const OnDevice on_device(device_);
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const QsaShapes s = shapes_of(g);
+    const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
+    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "verify tree: begin commit capture failed";
+        return false;
+    }
+    bool ok = true;
+    try {
+        copy_i32_from_mapped(reinterpret_cast<int32_t*>(d_tree_commit_),
+                             reinterpret_cast<const int32_t*>(m_tree_commit_),
+                             (int64_t) (sizeof(TreeCommitMeta) / sizeof(int32_t)), cs_);
+        int64_t qsa_index = 0, gdn_index = 0;
+        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        int64_t n_gdn = 0;
+        QsaKvCommitLayers kvl{};
+        QsaIndexerLayers il{};
+        int nq = 0;
+        int64_t mc = -1;
+        for (int64_t l = lb_; l < le_; ++l) {
+            if (!is_qsa_layer(g, l)) {
+                ++n_gdn;
+            } else {
+                const QsaState& st = ss.qsa_states[qsa_index + nq];
+                const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                if (!wikn || !st.kv_q4) { ok = false; if (err.empty()) err = "verify tree commit: requires Q4 KV cache"; break; }
+                if (st.map.n_cold > 0) {
+                    kv_stream_ensure_append_steps(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st),
+                                                  d_tree_commit_->pos, 1, kTreeMaxNodes, s, cs_);
+                }
+                kvl.k_q4[nq] = st.k_q4;
+                kvl.v_q4[nq] = st.v_q4;
+                kvl.page_table[nq] = st.page_table;
+                kvl.host_k_q4[nq] = st.map.n_cold > 0 ? nullptr : st.host.k_q4;
+                kvl.host_v_q4[nq] = st.map.n_cold > 0 ? nullptr : st.host.v_q4;
+                mc = st.max_cells;
+                il.gamma[nq] = (const float*) wikn->data;
+                il.tail_src[nq] = nullptr;
+                il.tail[nq] = st.idx_tail;
+                il.dead[nq] = st.idx_dead;
+                il.pooled[nq] = st.idx_pooled;
+                il.pooled_fp8[nq] = st.idx_pooled_fp8;
+                il.pooled_scale[nq] = st.idx_pooled_scale;
+                il.block_pos[nq] = st.idx_block_pos;
+                ++nq;
+            }
+        }
+        kvl.n = nq;
+        if (ok && n_gdn > 0) {
+            gdn_commit_tree_layers(
+                ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+                qkv_L_ + (size_t) gdn_index * MT * C, MT * C,
+                h_L_ + (size_t) gdn_index * MT * C, MT * C,
+                gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV, MT * HV,
+                (int) C, (int) g.ssm_k_heads, (int) HV, (int) n_gdn, d_tree_commit_, cs_);
+        }
+        if (ok && nq > 0) {
+            kv_commit_q4_tree_layers(kvl, tree_k_q4_L_ + (size_t) qsa_index * (size_t) tree_kv_stride_,
+                                     tree_v_q4_L_ + (size_t) qsa_index * (size_t) tree_kv_stride_,
+                                     tree_kv_stride_, d_tree_commit_, s, cs_);
+            native_qsa_indexer_commit_tree_layers(idx_raw_L_ + (size_t) qsa_index * MT * ID, MT * ID,
+                                                  d_tree_commit_, 0, EPS, il, nq, s, mc, rope_scaling(), cs_);
+        }
+        if (ok && ss.ple.ready() && ple_stage()) {
+            native_ple_history_commit_tree(ss.ple.hist, tree_ple_norm_, d_tree_commit_, cs_);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("verify tree commit: ") + e.what();
+        ok = false;
+    }
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (!ok || ce != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        if (err.empty()) err = std::string("verify tree commit capture: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    const bool made = instantiate_evicting(tree_commit_exec_, graph, {}, "verify tree commit instantiate: ", err, 0);
+    cudaGraphDestroy(graph);
+    return made;
+}
+
+void Verifier::stage_tree_inputs(int B, int n_nodes, const int32_t* tokens, const int32_t* parent, int64_t pos0) {
+    using namespace strata::kernels;
+    const ModelGeometry& g = *g_;
+    const QsaShapes s = shapes_of(g);
+    int32_t depth[kTreeMaxNodes] = {};
+    build_tree_meta(parent, n_nodes, depth, h_tree_meta_->gdn, h_tree_meta_->ple, h_tree_meta_->qsa);
+
+    int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
+    int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
+    int32_t pref_step[kStepCount] = {0, 0, 0, 0};
+    if (pos0 > 0) qsa_step_fill(pref_step, pos0 - 1, s);
+
+    for (int t = 0; t < B; ++t) {
+        const bool active = t < n_nodes;
+        const int32_t tok_t = active ? tokens[t] : tokens[0];
+        const int32_t pos_t = active ? (int32_t) (pos0 + depth[t]) : (int32_t) pos0;
+        const int32_t n_anc_t = active ? (depth[t] + 1) : 1;
+        const int32_t total_w = (int32_t) qsa_selection_width((int64_t) pos_t + 1, s);
+        const int32_t pref_w = std::max<int32_t>(0, std::min<int32_t>(pref_step[kStepNKv], total_w - n_anc_t));
+        h_tok_[t] = tok_t;
+        for (int c = 0; c < kStepCount; ++c) h_step_[t * kStepCount + c] = pref_step[c];
+        h_step_[t * kStepCount + kStepWidth] = pref_w;
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
+        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
+        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
+
+        if (h_ple_prev_ != nullptr) {
+            int32_t anc1 = ss_->ple_prev[1], anc2 = ss_->ple_prev[0];
+            if (active && t > 0) {
+                const int p1 = parent[t];
+                if (p1 >= 0) {
+                    anc1 = tokens[p1];
+                    const int p2 = (p1 > 0) ? parent[p1] : -1;
+                    anc2 = (p2 >= 0) ? tokens[p2] : ss_->ple_prev[1];
+                }
+            }
+            h_ple_prev_[t * 2 + 0] = anc2;
+            h_ple_prev_[t * 2 + 1] = anc1;
+        }
+    }
+    *(volatile uint32_t*) h_seq_ = 0;
+    *(volatile uint32_t*) h_flag_ = 0;
+    *(volatile uint32_t*) h_flagA_ = 0;
+    *(volatile uint32_t*) h_flagB_ = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    strata_store_fence();
+    last_t_ = n_nodes;
+    last_tree_ = true;
+    last_tree_bucket_ = B;
+    last_pos0_ = pos0;
+    for (int t = 0; t < n_nodes; ++t) last_tokens_[t] = tokens[t];
+}
+
+bool Verifier::prepare_tree(std::string& err) {
+    if (!ar_on()) return true;   // only pre-capture when all-resident single-stage
+    if (!ensure_tree_buffers(err) || !capture_tree_commit(err)) return false;
+    for (int B : {8, 12, 16}) {
+        if (B <= max_t_ && !capture_tree(B, err)) return false;
+    }
+    return true;
+}
+
+bool Verifier::run_tree(int n_nodes, const int32_t* tokens, const int32_t* parent, int64_t pos0,
+                        PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+    if (n_nodes <= 1) {
+        last_tree_ = false;
+        return run(1, tokens, pos0, pool, user, out, err);
+    }
+    using namespace strata::kernels;
+    const OnDevice on_device(device_);
+    last_batch_ = false;
+    if (n_nodes > kTreeMaxNodes || n_nodes > max_t_) {
+        err = "verify tree: n_nodes out of range";
+        return false;
+    }
+    if (next_ != nullptr || lb_ > 0) {
+        err = "verify tree: multi-stage split unsupported in tree mode";
+        return false;
+    }
+    if (released_.load()) {
+        err = "verify tree: an earlier window never finished on the GPU";
+        return false;
+    }
+    refresh_ar();
+    if (!ar_on()) {
+        err = "verify tree: requires all-resident VRAM expert cache";
+        return false;
+    }
+    int B = (n_nodes <= 8) ? 8 : (n_nodes <= 12 ? 12 : 16);
+    if (B > max_t_) {
+        err = "verify tree: bucket exceeds verifier max_t";
+        return false;
+    }
+    int max_depth = 0;
+    {
+        int32_t dtmp[kTreeMaxNodes] = {};
+        for (int i = 0; i < n_nodes; ++i) {
+            if (i == 0 ? parent[i] != -1 : (parent[i] < 0 || parent[i] >= i)) {
+                err = "verify tree: parent array must be topologically sorted with parent[0] == -1";
+                return false;
+            }
+            dtmp[i] = (i == 0) ? 0 : dtmp[parent[i]] + 1;
+            if (dtmp[i] > max_depth) max_depth = dtmp[i];
+        }
+    }
+    if (pos0 + max_depth + 1 > ss_->qsa_states[ss_->qsa_primary()].max_cells) {
+        err = "verify tree: tree depth runs past max context";
+        return false;
+    }
+    if (!capture_tree(B, err) || !capture_tree_commit(err)) return false;
+
+    const Clock::time_point t0 = Clock::now();
+    stage_tree_inputs(B, n_nodes, tokens, parent, pos0);
+    if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    ms_host += ms_since(t0);
+
+    const cudaError_t le = cudaGraphLaunch(tree_exec_[B], cs_);
+    if (le != cudaSuccess) { err = std::string("verify tree launch: ") + cudaGetErrorString(le); return false; }
+    const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (se != cudaSuccess) { err = std::string("verify tree sync: ") + cudaGetErrorString(se); return false; }
+    commit_pending_ = false;
+    if (h_plan_err_ != nullptr && *(const volatile uint32_t*) h_plan_err_ != 0) {
+        err = "verify tree: resident_plan saw a non-resident expert";
+        return false;
+    }
+    if (prof_on_) collect_profile();
+    note_nonfinite(n_nodes, nullptr);
+    for (int t = 0; t < n_nodes; ++t) out[t] = h_out_[t];
+    ++windows;
+    progress_at("decode");
+    progress_beat();
+    return true;
+}
+
+bool Verifier::commit_tree(const int32_t* accepted_nodes, int n_keep, std::string& err) {
+    if (!last_tree_) return commit(n_keep, err);
+    if (n_keep < 1 || n_keep > last_t_ || accepted_nodes == nullptr) {
+        err = "verify tree commit: invalid n_keep";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    const Clock::time_point t0 = Clock::now();
+    h_tree_commit_->n_keep = n_keep;
+    for (int j = 0; j < strata::kernels::kTreeMaxNodes; ++j) {
+        h_tree_commit_->nodes[j] = j < n_keep ? accepted_nodes[j] : 0;
+        h_tree_commit_->pos[j] = j < n_keep ? (int32_t) (last_pos0_ + j) : -1;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    strata_store_fence();
+    const cudaError_t le = cudaGraphLaunch(tree_commit_exec_, cs_);
+    if (le != cudaSuccess) { err = std::string("verify tree commit launch: ") + cudaGetErrorString(le); return false; }
+    if (!g_commit_async) {
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) { err = std::string("verify tree commit sync: ") + cudaGetErrorString(se); return false; }
+    } else {
+        const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+        if (re != cudaSuccess) { err = std::string("verify tree commit event: ") + cudaGetErrorString(re); return false; }
+        (void) cudaStreamQuery(cs_);
+        commit_pending_ = true;
+    }
+    if (ple_stage()) {
+        for (int j = 0; j < n_keep; ++j) {
+            ss_->ple_prev[0] = ss_->ple_prev[1];
+            ss_->ple_prev[1] = last_tokens_[accepted_nodes[j]];
+        }
+    }
+    ms_commit += ms_since(t0);
+    return true;
+}
+
+bool Verifier::gather_tree_taps(float* landing, int landing_device, const int32_t* accepted_nodes, int n_keep,
+                                cudaStream_t wait_stream, std::string& err) {
+    if (!tap_on_ || tap_dev_ == nullptr || landing == nullptr || accepted_nodes == nullptr || n_keep <= 0)
+        return true;
+    const OnDevice on_device(device_);
+    const size_t row_floats = (size_t) tap_layers_.size() * (size_t) g_->n_embd;
+    const size_t row_bytes = row_floats * sizeof(float);
+    for (int j = 0; j < n_keep; ++j) {
+        const int src_row = accepted_nodes[j];
+        const cudaError_t ce = (landing_device == device_)
+            ? cudaMemcpyAsync(landing + (size_t) j * row_floats, tap_dev_ + (size_t) src_row * row_floats,
+                              row_bytes, cudaMemcpyDeviceToDevice, wait_stream)
+            : cudaMemcpyPeerAsync(landing + (size_t) j * row_floats, landing_device,
+                                  tap_dev_ + (size_t) src_row * row_floats, device_, row_bytes, wait_stream);
+        if (ce != cudaSuccess) {
+            err = std::string("verify gather_tree_taps: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace strata::core

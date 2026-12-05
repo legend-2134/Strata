@@ -72,13 +72,20 @@ __device__ __forceinline__ long long resolve_qsa_row(const QsaAttnPools& p, int 
     }
     return -1ll;
 }
-__device__ __forceinline__ const uint8_t* q4_row_ptr(const QsaAttnPools& p, bool value, long long row) {
+constexpr long long kTreeRowSentinel = -(1ll << 40);
+__device__ __forceinline__ const uint8_t* q4_row_ptr(const QsaAttnPools& p, bool value, long long row,
+                                                     const uint8_t* tree_k_q4 = nullptr,
+                                                     const uint8_t* tree_v_q4 = nullptr) {
+    if (tree_k_q4 != nullptr && row <= kTreeRowSentinel) {
+        return (value ? tree_v_q4 : tree_k_q4) + (kTreeRowSentinel - row) * 144ll;
+    }
     if (row >= 0) return (value ? p.v_q4 : p.k_q4) + row * 144ll;
     return (value ? p.cold_v_q4 : p.cold_k_q4) + ((-row) - 2ll) * 144ll;
 }
-__device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
-    // Phase 1/2: Software INT4 (uint32_t = 8 values) + per-16 UE5M3 scale (144 B/head, hot VRAM or zero-copy UVA cold DDR4).
-    const uint8_t* row_ptr = q4_row_ptr(p, value, row);
+__device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long row, int d0, float* out,
+                                         const uint8_t* tree_k_q4 = nullptr, const uint8_t* tree_v_q4 = nullptr) {
+    // Phase 1/2: Software INT4 (uint32_t = 8 values) + per-16 UE5M3 scale (144 B/head, hot VRAM, UVA cold DDR4, or tree scratch).
+    const uint8_t* row_ptr = q4_row_ptr(p, value, row, tree_k_q4, tree_v_q4);
     const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(row_ptr + (d0 >> 1)));
     const float d = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + (d0 >> 4)));
     const float neg8d = -8.0f * d;
@@ -88,15 +95,16 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
     }
 }
 template <int KV_MODE>
-__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out,
+                                      const uint8_t* tree_k_q4 = nullptr, const uint8_t* tree_v_q4 = nullptr) {
     if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
     else if constexpr (KV_MODE == 1) load8_q8(p, value, row, d0, out);
     else if constexpr (KV_MODE == 3) {
         // hybrid K8V4: both sides are defined - K unrotated INT8, V rotated Q4_0 - so a value=true call
         // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
-        if (value) load8_q4(p, value, row, d0, out);
+        if (value) load8_q4(p, value, row, d0, out, tree_k_q4, tree_v_q4);
         else load8_q8(p, value, row, d0, out);
-    } else load8_q4(p, value, row, d0, out);
+    } else load8_q4(p, value, row, d0, out, tree_k_q4, tree_v_q4);
 }
 
 // One cell's G probabilities (G/4 broadcast float4 loads) into the G accumulators: every accumulator takes one fmaf,
@@ -173,30 +181,36 @@ __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
 // The chunk kernel's body; `p` is the query's KV pools (the call's one set, or blockIdx.z's slot's set).
 // (the body is a device function so the batch window's rows kernel below can run it over each query's own pools without
 // the default kernel's signature, or the function-pointer types the pre-sm_75 / HIP selections build, changing)
-template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12>
+template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool TREE_Q4 = false>
 __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPools p,
                                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
                                                 int n_kv_heads, int page_size, float scale,
                                                 float* __restrict__ part_acc, float* __restrict__ part_m,
                                                 float* __restrict__ part_l, int n_chunks, int cap,
-                                                long long scratch_stride) {
+                                                long long scratch_stride,
+                                                const uint8_t* __restrict__ tree_k_q4 = nullptr,
+                                                const uint8_t* __restrict__ tree_v_q4 = nullptr,
+                                                const TreeQsaMeta* __restrict__ tree_qsa = nullptr) {
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
-    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    ids += (size_t) blockIdx.z * (size_t) cap;
-    step += (size_t) blockIdx.z * kStepCount;
-    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
-    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
-    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+    const int q_idx = (int) blockIdx.z;
+    q += (size_t) q_idx * (size_t) (n_kv_heads * G) * HD;
+    ids += (size_t) q_idx * (size_t) cap;
+    step += (size_t) q_idx * kStepCount;
+    part_acc += (size_t) q_idx * (size_t) scratch_stride;
+    part_m += (size_t) q_idx * (size_t) scratch_stride;
+    part_l += (size_t) q_idx * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
     __shared__ float sp[G][CHUNK];                // scores, then probabilities
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
-    const int n_ids = __ldg(step + kStepWidth);
+    const int n_pref = __ldg(step + kStepWidth);
+    const int n_anc = (TREE_Q4 && tree_qsa != nullptr && q_idx < tree_qsa->n_nodes) ? tree_qsa->anc_len[q_idx] : 0;
+    const int n_ids = TREE_Q4 ? (n_pref + n_anc) : n_pref;
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
     const int n_here = min(CHUNK, n_ids - c0);
     const int slot = kvh * n_chunks + chunk;
-    if (n_here <= 0) {
+    if (n_here <= 0 || (TREE_Q4 && tree_qsa != nullptr && q_idx >= tree_qsa->n_nodes)) {
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
     }
@@ -211,7 +225,19 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     }
     if (t < CHUNK) {
         long long r = -1;
-        if (t < n_here) r = resolve_qsa_row(p, ids[c0 + t], kvh, n_kv_heads, page_size);
+        if (t < n_here) {
+            const int sel_i = c0 + t;
+            if constexpr (TREE_Q4) {
+                if (sel_i >= n_pref) {
+                    const int anc_node = tree_qsa->anc_nodes[q_idx][sel_i - n_pref];
+                    r = kTreeRowSentinel - ((long long) anc_node * n_kv_heads + kvh);
+                } else {
+                    r = resolve_qsa_row(p, ids[sel_i], kvh, n_kv_heads, page_size);
+                }
+            } else {
+                r = resolve_qsa_row(p, ids[sel_i], kvh, n_kv_heads, page_size);
+            }
+        }
         srow[t] = r;
     }
     __syncthreads();
@@ -230,7 +256,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #pragma unroll
             for (int l = 0; l < 32; ++l) {
                 float k8[8];
-                load8<KV_MODE>(p, false, srow[c], l * 8, k8);
+                load8<KV_MODE>(p, false, srow[c], l * 8, k8, tree_k_q4, tree_v_q4);
 #pragma unroll
                 for (int j = 0; j < HPT; ++j) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h0 + j][l * 8]);
@@ -258,7 +284,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         }
         if constexpr (REDUCE12) {
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        load8<KV_MODE>(p, false, srow[c], lane * 8, k8, tree_k_q4, tree_v_q4);
         float part[16];
 #pragma unroll
         for (int h = 0; h < G; ++h) {
@@ -276,7 +302,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         if ((lane & 1) == 0 && head < G) sp[head][c] = score * scale;
         } else {
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        load8<KV_MODE>(p, false, srow[c], lane * 8, k8, tree_k_q4, tree_v_q4);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
             const int qflip = QUERY_SWIZZLE ? (lane & 4) : 0;
@@ -314,8 +340,8 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         } else if constexpr (KV_MODE == 1) {
             const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
             v = (float) p.v_q[srow[c] * HD + t] * sc;
-        } else {   // modes 2 and 3: V is rotated software INT4 + per-16 UE5M3 scale (144 B/head, hot or UVA cold)
-            const uint8_t* row_ptr = q4_row_ptr(p, true, srow[c]);
+        } else {   // modes 2 and 3: V is rotated software INT4 + per-16 UE5M3 scale (144 B/head, hot, UVA cold, or tree scratch)
+            const uint8_t* row_ptr = q4_row_ptr(p, true, srow[c], tree_k_q4, tree_v_q4);
             const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(row_ptr) + (t >> 3));
             const float d = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + (t >> 4)));
             const int nibble = (int) ((w >> (4 * (t & 7))) & 0x0Fu) - 8;
@@ -1238,8 +1264,50 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     }
 }
 
+// Phase 3: Bit-exact Q4 chunked tree attention — reads in-flight tree ancestors directly inside the
+// identical attn_chunk_body arithmetic so W=8/12/16 matches T=1 bit-for-bit (0.000e+00 ULP delta!).
+__global__ void __launch_bounds__(THREADS) attn_chunk_tree_q4_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride,
+    const uint8_t* __restrict__ tree_k_q4, const uint8_t* __restrict__ tree_v_q4,
+    const TreeQsaMeta* __restrict__ tree_qsa) {
+    attn_chunk_body<2, false, false, false, true>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m,
+                                                  part_l, n_chunks, cap, scratch_stride, tree_k_q4, tree_v_q4,
+                                                  tree_qsa);
+}
+
+void qsa_decode_attn_tree(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                          const uint8_t* tree_k_q4, const uint8_t* tree_v_q4, const TreeQsaMeta* tree_qsa,
+                          int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+    if (n_q <= 0) return;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+        !pools.page_table || !tree_k_q4 || !tree_v_q4 || !tree_qsa || n_q > kTreeMaxNodes) {
+        std::fprintf(stderr, "qsa_decode_attn_tree: unsupported geometry or missing buffers\n");
+        std::exit(1);
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    const int n_chunks = (int) ((cap + kTreeMaxNodes + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    float* part_acc = scratch;
+    float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const float scale = 1.0f / sqrtf((float) HD);
+    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    attn_chunk_tree_q4_kernel<<<grid, THREADS, 0, st>>>(
+        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+        part_acc, part_m, part_l, n_chunks, (int) cap, stride, tree_k_q4, tree_v_q4, tree_qsa);
+    attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
+        part_acc, part_m, part_l, n_chunks, attn, stride);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_tree: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
-    const int64_t chunks = (cap + CHUNK - 1) / CHUNK;
+    const int64_t chunks = (cap + kTreeMaxNodes + CHUNK - 1) / CHUNK;
     return (uint64_t) chunks * (uint64_t) s.n_head * (HD + 2) + 64;
 }
 

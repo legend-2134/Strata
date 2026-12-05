@@ -15,6 +15,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/tree_spec.hpp"
 
 #include <cstdint>
 
@@ -36,7 +37,7 @@ struct QsaAttnPools {
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
-inline constexpr int kAttnRowsMax = 8;
+inline constexpr int kAttnRowsMax = 16;
 struct QsaAttnPoolsRows {
     QsaAttnPools p[kAttnRowsMax];
     int n = 0;
@@ -82,5 +83,12 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
 /// over rows.p[z] - one launch instead of one per query, the same per-query arithmetic (bit-identical outputs).
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+
+/// Phase 3: Branch-safe QSA tree decode attention for `n_q <= kTreeMaxNodes` nodes.
+/// Attends committed prefix cells [0..pos0-1] via `pools`/`ids`/`steps` AND in-flight quantized tree K/V
+/// (`tree_k_q4`, `tree_v_q4`, layout [n_q][n_head_kv][144 B]) filtered by exact `tree_qsa->anc_mask[q]`.
+void qsa_decode_attn_tree(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                          const uint8_t* tree_k_q4, const uint8_t* tree_v_q4, const TreeQsaMeta* tree_qsa,
+                          int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
 }  // namespace strata::kernels

@@ -15,6 +15,7 @@
 #pragma once
 
 #include "strata/kernels/window_limits.hpp"
+#include "strata/kernels/tree_spec.hpp"
 
 #include <cstdint>
 
@@ -77,6 +78,23 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+
+/// Phase 3: Branch-safe tree GDN 4-tap conv1d + SiLU + L2 norm along exact ancestor window [anc3, anc2, anc1, self].
+void gdn_conv_l2_tree(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                      int qk_heads, float eps, int max_t, const TreeGdnMeta* meta_dev, void* stream);
+
+/// Phase 3: Single-launch DFS register-resident FP32 GDN tree recurrence + output norm/gate.
+/// Persistent `state` is READ-ONLY during verify; branch points checkpoint into shared 1-layer `tree_state_scratch`.
+void gdn_step_norm_tree(const float* state, float* tree_state_scratch, const float* h, int conv_channels,
+                        const float* gate, const float* beta, const float* z, const float* gamma, float eps,
+                        float* y, int h_k, int h_v, int max_t, const TreeGdnMeta* meta_dev, void* stream);
+
+/// Phase 3: Single fused post-verify commit of accepted path `commit_dev->nodes[0..n_keep-1]` across all `n_layers`
+/// GDN layers (1 launch for conv history + 1 launch for FP32 recurrent state replay).
+void gdn_commit_tree_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                            const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                            int conv_channels, int h_k, int h_v, int n_layers, const TreeCommitMeta* commit_dev,
+                            void* stream);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be

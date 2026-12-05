@@ -123,6 +123,72 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
                      packed8, s8);
 }
 
+// Batch windows: up to 16 rows across distinct slots in ONE launch (exclusive VRAM hot pool; no host mirror needed).
+__global__ void kv_append_q4_rows_kernel(QsaKvAppendRows rows, const int32_t* __restrict__ step, int step_stride,
+                                         const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                         int kv_heads, int head_dim, int page_size) {
+    const int step_idx = (int) (blockIdx.z >> 1);
+    const bool is_v = (blockIdx.z & 1u) != 0u;
+    const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
+    const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const long long step_off = (long long) step_idx * kv_heads * head_dim;
+    const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
+    uint32_t packed8;
+    uint8_t s8;
+    q4_fp8_group16(x, t, packed8, s8);
+    const int32_t* table = rows.page_table[step_idx];
+    const long long page = (long long) table[pos / page_size];
+    if (page >= 0) {
+        uint8_t* pool = is_v ? rows.v_q4[step_idx] : rows.k_q4[step_idx];
+        q4_fp8_store(pool, (page * kv_heads + h) * page_size + (pos % page_size), b, t, packed8, s8);
+    }
+}
+
+// Phase 3: Quantize tree candidate K/V directly into contiguous [node][kv_head][144 B] Q4 scratch.
+__global__ void kv_quant_q4_tree_scratch_kernel(uint8_t* __restrict__ tree_k_q4, uint8_t* __restrict__ tree_v_q4,
+                                                const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                                int kv_heads, int head_dim) {
+    const int node = (int) (blockIdx.z >> 1);
+    const bool is_v = (blockIdx.z & 1u) != 0u;
+    const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const float x = (is_v ? vcur : kcur)[((long long) node * kv_heads + h) * head_dim + b * QK4_0 + t];
+    uint32_t packed8;
+    uint8_t s8;
+    q4_fp8_group16(x, t, packed8, s8);
+    q4_fp8_store(is_v ? tree_v_q4 : tree_k_q4, (long long) node * kv_heads + h, b, t, packed8, s8);
+}
+
+// Phase 3: Single-launch copy of accepted tree K/V rows [0..n_keep-1] into committed paged Q4 pools across all QSA layers.
+// Grid: (n_layers, kTreeMaxNodes, n_head_kv * 2), Block: 36 threads (144 bytes = 36 x uint32_t).
+__global__ void kv_commit_q4_tree_layers_kernel(QsaKvCommitLayers L, const uint8_t* __restrict__ tree_k_q4_L,
+                                                const uint8_t* __restrict__ tree_v_q4_L, long long layer_stride_bytes,
+                                                const TreeCommitMeta* __restrict__ commit, int kv_heads, int page_size) {
+    const int j = blockIdx.y;
+    const int n_keep = commit->n_keep;
+    if (j >= n_keep) return;
+    const int qi = blockIdx.x;
+    const int h = (int) (blockIdx.z >> 1);
+    const bool is_v = (blockIdx.z & 1u) != 0u;
+    const int w = threadIdx.x;   // 0..35 (36 * 4 = 144 bytes)
+    if (w >= 36) return;
+    const int node = commit->nodes[j];
+    const long long pos = (long long) commit->pos[j];
+    if (pos < 0) return;
+    const uint8_t* src_base = (is_v ? tree_v_q4_L : tree_k_q4_L) + (long long) qi * layer_stride_bytes;
+    const uint32_t val = reinterpret_cast<const uint32_t*>(src_base + ((long long) node * kv_heads + h) * 144ll)[w];
+    const long long page = (long long) L.page_table[qi][pos / page_size];
+    if (page >= 0) {
+        uint8_t* dst_pool = is_v ? L.v_q4[qi] : L.k_q4[qi];
+        const long long dst_row = (page * kv_heads + h) * page_size + (pos % page_size);
+        reinterpret_cast<uint32_t*>(dst_pool + dst_row * 144ll)[w] = val;
+    }
+    uint8_t* hpool = is_v ? L.host_v_q4[qi] : L.host_k_q4[qi];
+    if (hpool != nullptr) {
+        const long long hrow = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        reinterpret_cast<uint32_t*>(hpool + hrow * 144ll)[w] = val;
+    }
+}
+
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
 __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                           const int32_t* __restrict__ table, int64_t pos0,
@@ -215,6 +281,38 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
                        const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                        const KvHostPools* host) {
     kv_append_q4_steps(k_q4, v_q4, page_table, step, 0, 1, kcur, vcur, s, stream, host);
+}
+
+void kv_append_q4_rows(const QsaKvAppendRows& rows, const int32_t* step, int step_stride,
+                       const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
+    if (rows.n <= 0) return;
+    need_256(s, "kv_append_q4_rows");
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (rows.n * 2));
+    kv_append_q4_rows_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+        rows, step, step_stride, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    check("kv_append_q4_rows launch");
+}
+
+void kv_quant_q4_tree_scratch(uint8_t* tree_k_q4, uint8_t* tree_v_q4, const float* kcur, const float* vcur,
+                              int n_nodes, const QsaShapes& s, void* stream) {
+    if (n_nodes <= 0) return;
+    need_256(s, "kv_quant_q4_tree_scratch");
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (n_nodes * 2));
+    kv_quant_q4_tree_scratch_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+        tree_k_q4, tree_v_q4, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim);
+    check("kv_quant_q4_tree_scratch launch");
+}
+
+void kv_commit_q4_tree_layers(const QsaKvCommitLayers& layers, const uint8_t* tree_k_q4_L, const uint8_t* tree_v_q4_L,
+                              int64_t layer_stride_bytes, const TreeCommitMeta* commit_dev, const QsaShapes& s,
+                              void* stream) {
+    if (layers.n <= 0) return;
+    need_256(s, "kv_commit_q4_tree_layers");
+    const dim3 grid((unsigned) layers.n, (unsigned) kTreeMaxNodes, (unsigned) (s.n_head_kv * 2));
+    kv_commit_q4_tree_layers_kernel<<<grid, 64, 0, (cudaStream_t) stream>>>(
+        layers, tree_k_q4_L, tree_v_q4_L, (long long) layer_stride_bytes, commit_dev,
+        (int) s.n_head_kv, (int) s.page_size);
+    check("kv_commit_q4_tree_layers launch");
 }
 
 void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T, const float* K,

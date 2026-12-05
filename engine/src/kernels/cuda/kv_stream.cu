@@ -335,6 +335,142 @@ __global__ void __launch_bounds__(RT) ensure_append_kernel(KvStreamMap m, const 
     }
 }
 
+struct KvEnsureRunArgs {
+    KvStreamMap m[KvStreamEnsureGroups::kMax];
+    Runs r[KvStreamEnsureGroups::kMax];
+    int first[KvStreamEnsureGroups::kMax];
+    int count[KvStreamEnsureGroups::kMax];
+    int n = 0;
+};
+
+__global__ void __launch_bounds__(RT) ensure_append_groups_kernel(KvEnsureRunArgs g, const int32_t* __restrict__ steps,
+                                                                  int step_stride, int page_size) {
+    const int gi = blockIdx.x;
+    if (gi >= g.n) return;
+    KvStreamMap m = g.m[gi];
+    if (m.n_cold <= 0) return;
+    const int n_steps = g.count[gi];
+    const int32_t* st_ptr = steps + (long long) g.first[gi] * step_stride;
+    __shared__ int s_nmiss, s_cut;
+    __shared__ int warp_sums[32];
+    const int epoch = m.ctl[0] + 1;
+    if (threadIdx.x == 0) s_nmiss = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_steps; i += RT) {
+        const int pos = st_ptr[(long long) i * step_stride + kStepPos];
+        if (pos < 0) continue;
+        const int b = pos / page_size;
+        if (b >= m.n_blocks) continue;
+        const int sl = m.page_table[b];
+        if (sl >= 0) {
+            m.slot_stamp[sl] = epoch;
+            m.slot_ref[sl] = 1;
+        } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+            m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+        }
+    }
+    __syncthreads();
+    const int need = s_nmiss;
+    if (need == 0) {
+        if (threadIdx.x == 0) { m.ctl[0] = epoch; m.ctl[2] = 0; }
+        return;
+    }
+    const int n = (int) m.n_slots;
+    int hand = m.ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const bool mine = m.slot_stamp[j] == epoch;
+        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+        int total = 0;
+        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) s_cut = RT;
+        __syncthreads();
+        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            m.miss_slot[got + rank] = j;
+            m.slot_stamp[j] = epoch;
+        } else if (threadIdx.x < cut && !mine) {
+            m.slot_ref[j] = 0;
+        }
+        got += total < want ? total : want;
+        hand = (int) (((long long) hand + cut) % n);
+        __syncthreads();
+    }
+    const int placed = got < need ? got : need;
+    for (int k = threadIdx.x; k < need; k += RT) {
+        const int b = m.miss_block[k];
+        if (k >= placed) { m.page_table[b] = -1; continue; }
+        const int sl = m.miss_slot[k];
+        const int old = m.slot_block[sl];
+        const int csl = m.cold_table[b];
+        m.miss_cold[k] = csl;
+        m.miss_evict_cold[k] = -1;
+        if (old >= 0) {
+            m.page_table[old] = -1;
+            if (csl >= 0) {
+                m.cold_table[old] = csl;
+            } else {
+                const int ec = atomicAdd(&m.ctl[10], 1);
+                if (ec < (int) m.n_cold) {
+                    m.cold_table[old] = ec;
+                    m.miss_evict_cold[k] = ec;
+                } else {
+                    m.ctl[3] = 1;
+                }
+            }
+        }
+        m.cold_table[b] = -1;
+        m.slot_block[sl] = b;
+        m.slot_stamp[sl] = epoch;
+        m.slot_ref[sl] = 1;
+        m.page_table[b] = sl;
+    }
+    if (threadIdx.x == 0) {
+        m.ctl[0] = epoch;
+        m.ctl[1] = hand;
+        m.ctl[2] = placed;
+        if (placed < need) m.ctl[3] = 1;
+    }
+}
+
+__global__ void copy_groups_kernel(KvEnsureRunArgs g) {
+    const int gi = blockIdx.y;
+    if (gi >= g.n) return;
+    const KvStreamMap m = g.m[gi];
+    if (m.n_cold <= 0) return;
+    const int need = m.ctl[2];
+    if (need <= 0) return;
+    const Runs r = g.r[gi];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long sl = m.miss_slot[k];
+        const long long csl = m.miss_cold[k];
+        if (csl >= 0) {
+            for (int a = 0; a < r.n; ++a) {
+                uint4* cold_p = reinterpret_cast<uint4*>(const_cast<uint8_t*>(r.src[a]) + csl * r.len[a]);
+                uint4* hot_p = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+                for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) {
+                    const uint4 cv = cold_p[i];
+                    const uint4 hv = hot_p[i];
+                    hot_p[i] = cv;
+                    cold_p[i] = hv;
+                }
+            }
+        } else {
+            const long long ec = m.miss_evict_cold[k];
+            if (ec >= 0) {
+                for (int a = 0; a < r.n; ++a) {
+                    uint4* cold_p = reinterpret_cast<uint4*>(const_cast<uint8_t*>(r.src[a]) + ec * r.len[a]);
+                    uint4* hot_p = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+                    for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) cold_p[i] = hot_p[i];
+                }
+            }
+        }
+    }
+}
+
 __global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
     if (m.n_cold > 0) {
@@ -412,6 +548,23 @@ void kv_stream_ensure_append_steps(const KvStreamMap& m, const QsaAttnPools& slo
     check("ensure_append_steps");
     copy_kernel<<<32, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("ensure_append_copy");
+}
+
+void kv_stream_ensure_append_groups(const KvStreamEnsureGroups& g, int fmt, const int32_t* steps, int step_stride,
+                                    const QsaShapes& s, void* stream) {
+    if (g.n <= 0) return;
+    KvEnsureRunArgs a{};
+    a.n = g.n;
+    for (int i = 0; i < g.n; ++i) {
+        a.m[i] = g.m[i];
+        a.r[i] = runs_of(g.slots[i], g.host[i], fmt, s);
+        a.first[i] = g.first[i];
+        a.count[i] = g.count[i];
+    }
+    ensure_append_groups_kernel<<<(unsigned) g.n, RT, 0, (cudaStream_t) stream>>>(a, steps, step_stride, (int) s.page_size);
+    check("ensure_append_groups");
+    copy_groups_kernel<<<dim3(8, (unsigned) g.n), 128, 0, (cudaStream_t) stream>>>(a);
+    check("ensure_append_groups_copy");
 }
 
 void kv_stream_ensure_append_range(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,

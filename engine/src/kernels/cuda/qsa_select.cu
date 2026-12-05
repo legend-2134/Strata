@@ -4593,14 +4593,14 @@ block_scores_fp8_tc_kernel(const uint8_t* __restrict__ pooled_fp8, const uint16_
 }
 #endif
 
-// Phase 2b Rule 4: Vectorized uint4 (16x FP8) + half2 __hfma2 multi-stream (--batch 8) FP8 scorer!
+// Phase 2b/3: Vectorized uint4 (16x FP8) + half2 __hfma2 multi-stream (--batch 8 / M<=16) FP8 scorer!
 __global__ void __launch_bounds__(SCORE_WARPS * 32)
 block_scores_fp8_rows_kernel(QsaScoreRowsFp8 srow, const float* __restrict__ q_idx,
                              const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
                              float* __restrict__ out) {
-    __shared__ __align__(16) __half2 sQ[8][IDX_HEADS][IDX_DIM / 2];
-    __shared__ float sQdown[8];
-    __shared__ int64_t s_nkv[8], s_nbid[8];
+    __shared__ __align__(16) __half2 sQ[16][IDX_HEADS][IDX_DIM / 2];
+    __shared__ float sQdown[16];
+    __shared__ int64_t s_nkv[16], s_nbid[16];
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (t < nq) {
@@ -4613,8 +4613,8 @@ block_scores_fp8_rows_kernel(QsaScoreRowsFp8 srow, const float* __restrict__ q_i
     constexpr int BPC = SCORE_WARPS * 4;
     if ((int64_t) blockIdx.x * BPC > top) return;
 
-    if (warp < nq) {
-        const float* qb = q_idx + (size_t) warp * IDX_HEADS * IDX_DIM;
+    for (int q = warp; q < nq; q += SCORE_WARPS) {
+        const float* qb = q_idx + (size_t) q * IDX_HEADS * IDX_DIM;
         float qm = 0.0f;
 #pragma unroll
         for (int i = lane; i < IDX_HEADS * IDX_DIM; i += 32) qm = fmaxf(qm, fabsf(__ldg(qb + i)));
@@ -4623,11 +4623,11 @@ block_scores_fp8_rows_kernel(QsaScoreRowsFp8 srow, const float* __restrict__ q_i
         int qe = 0;
         if (qm > 0.0f) frexpf(qm, &qe);
         const float qup = ldexpf(1.0f, 9 - qe);
-        if (lane == 0) sQdown[warp] = ldexpf(1.0f, qe - 1);
+        if (lane == 0) sQdown[q] = ldexpf(1.0f, qe - 1);
 #pragma unroll
         for (int i = lane; i < IDX_HEADS * (IDX_DIM / 2); i += 32) {
             const float2 q2 = __ldg(reinterpret_cast<const float2*>(qb + i * 2));
-            sQ[warp][i >> 6][i & 63] = __floats2half2_rn(q2.x * qup, q2.y * qup);
+            sQ[q][i >> 6][i & 63] = __floats2half2_rn(q2.x * qup, q2.y * qup);
         }
     }
     __syncthreads();

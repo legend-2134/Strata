@@ -13,6 +13,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/tree_spec.hpp"
 
 #include <cstdint>
 
@@ -50,6 +51,37 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
 void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
                         int step_stride, int n_steps, const float* kcur, const float* vcur, const QsaShapes& s,
                         void* stream, const KvHostPools* host = nullptr);
+
+/// Batch windows: append up to 16 rows across distinct slots in one launch (row r writes to its own k_q4/v_q4/page_table).
+struct QsaKvAppendRows {
+    static constexpr int kMax = 16;
+    uint8_t* k_q4[kMax] = {};
+    uint8_t* v_q4[kMax] = {};
+    const int32_t* page_table[kMax] = {};
+    int n = 0;
+};
+void kv_append_q4_rows(const QsaKvAppendRows& rows, const int32_t* step, int step_stride,
+                       const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
+
+/// Phase 3: Quantize `n_nodes` tree candidate K/V vectors (already RoPE'd @ pos0+depth[i] + FWHT256 rotated)
+/// into contiguous per-layer Q4 scratch `tree_k_q4 / tree_v_q4` ([max_t][n_head_kv][144 B]), NEVER touching committed pages.
+void kv_quant_q4_tree_scratch(uint8_t* tree_k_q4, uint8_t* tree_v_q4, const float* kcur, const float* vcur,
+                              int n_nodes, const QsaShapes& s, void* stream);
+
+/// Phase 3: Single-launch post-verify QSA Q4 KV commit across all `n_layers` QSA layers.
+/// Copies ONLY `commit_dev->nodes[0..n_keep-1]` from per-layer scratch into committed `k_q4/v_q4` at `commit_dev->pos[j]`.
+struct QsaKvCommitLayers {
+    static constexpr int kMax = 16;
+    uint8_t* k_q4[kMax] = {};
+    uint8_t* v_q4[kMax] = {};
+    const int32_t* page_table[kMax] = {};
+    uint8_t* host_k_q4[kMax] = {};
+    uint8_t* host_v_q4[kMax] = {};
+    int n = 0;
+};
+void kv_commit_q4_tree_layers(const QsaKvCommitLayers& layers, const uint8_t* tree_k_q4_L, const uint8_t* tree_v_q4_L,
+                              int64_t layer_stride_bytes, const TreeCommitMeta* commit_dev, const QsaShapes& s,
+                              void* stream);
 
 /// The prompt path: T consecutive (rotated) cells from pos0, K/V [T, n_head_kv, 256]; also into `stage` (identity
 /// layout, the one-layer staging pool of a streamed session) when given.

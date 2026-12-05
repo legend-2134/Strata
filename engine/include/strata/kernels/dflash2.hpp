@@ -92,6 +92,26 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
+/// Phase 3 Step 5: Batched multi-slot DFlash2 ring write (routes each context row `r` to slot `row_slot[r]`'s private K/V ring in ONE launch).
+struct Df2RingBatch {
+    static constexpr int kMaxSlots = 8;
+    uint16_t* kring[kMaxSlots] = {};
+    uint16_t* vring[kMaxSlots] = {};
+    int64_t* tag[kMaxSlots] = {};
+    int32_t epoch[kMaxSlots] = {};
+};
+void df2_kv_ring_batch(const float* kin, const float* vin, const float* gk, const int32_t* pos, const int32_t* row_slot,
+                       const float* table, const Df2RingBatch& rb, int slots, int rows, int heads, float eps, void* stream);
+
+/// Phase 3 Step 5: Gather `ndraft_per_slot` draft rows (local rows 1..ndraft_per_slot) per active slot out of [n_slots][8][H] into contiguous [n_slots * ndraft_per_slot][H].
+void df2_gather_draft_rows(const float* fn, float* dst, int n_slots, int ndraft_per_slot, int H, void* stream);
+
+/// Phase 3 Step 5: Batched candidate selector walk across `n_slots` active slots in ONE launch (`<<<n_slots, 256>>>`).
+/// Each slot s owns rows [s * ndraft_per_slot .. (s+1) * ndraft_per_slot - 1], writes out_tok[s * 8 + i] and out_prob[s * 8 + i].
+void df2_select_batch(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb,
+                      const uint16_t* succ_cb, int rank, int n_slots, int ndraft_per_slot,
+                      const int32_t* anchor_toks, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
@@ -103,6 +123,15 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 /// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+
+/// Phase 3: Probability-pruned dynamic candidate tree builder (up to `max_nodes <= 16` topologically sorted nodes).
+/// Expands the highest cumulative log-prob frontier leaves using DFlash2's top-16 + rank-256 bilinear transition codebooks.
+/// Writes root (node 0 = *anchor_tok, parent = -1, prob = 1.0) + up to max_nodes-1 children into out_tok/out_parent/out_prob
+/// and the actual node count into *out_n_nodes.
+void df2_select_tree(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb,
+                     const uint16_t* succ_cb, int rank, int rows, const int32_t* anchor_tok, int max_nodes,
+                     float min_child_p, int32_t* out_tok, int32_t* out_parent, float* out_prob,
+                     int32_t* out_n_nodes, void* stream, bool cb_q4 = false);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows

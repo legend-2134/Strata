@@ -1,5 +1,6 @@
 #pragma once
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/tree_spec.hpp"
 
 namespace strata::kernels {
 
@@ -41,5 +42,14 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
 /// as the per-token path's copies leave it for the commit.
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
+
+/// Phase 3: Branch-safe tree PLE postops for T <= kTreeMaxNodes nodes.
+/// Computes grouped norms, gate, gated value, normalized conv input (`norm_out`, T x D), and dilated causal conv
+/// along each node's exact ancestor chain `meta_dev->tap_anc` WITHOUT mutating persistent `history`.
+void native_ple_postops_tree(float* key, float* hidden, const float* value, const float* history, const PleWeights& w,
+                             float* norm_out, float* gated, float* gate, const TreePleMeta* meta_dev, int T, void* stream);
+
+/// Phase 3: Commit only the accepted path `commit_dev->nodes[0..n_keep-1]` from `norm_out` into persistent `history`.
+void native_ple_history_commit_tree(float* history, const float* norm_out, const TreeCommitMeta* commit_dev, void* stream);
 
 } // namespace strata::kernels

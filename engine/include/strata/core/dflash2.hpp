@@ -142,6 +142,24 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
+    /// Phase 3: Dynamic candidate tree extraction (W <= 16 nodes, root node 0 = anchor).
+    /// Reuses the captured DFlash2 round graph and appends a single 1-CTA df2_select_tree kernel (< 25 us).
+    bool draft_tree(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int max_nodes,
+                    float min_child_p, int32_t* out_tok, int32_t* out_parent, float* out_prob,
+                    int* out_n_nodes, std::string& err);
+
+    /// Phase 3 Step 5: Unified multi-slot batched DFlash2 drafting (1 weight read across all A <= 8 active slots!).
+    struct BatchDraftReq {
+        Dflash2Drafter* slot = nullptr;
+        int n_new = 0;
+        int64_t pos0 = 0;
+        int32_t anchor = 0;
+        int32_t* out_drafts = nullptr;
+        float* out_probs = nullptr;
+    };
+    float* batch_taps_buf(int max_rows, std::string& err);
+    bool draft_batch(const BatchDraftReq* reqs, int n_reqs, int ndraft_per_slot, std::string& err);
+
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
@@ -284,6 +302,10 @@ private:
     CtxBatch* ctx_batch_ = nullptr;
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
+    struct BatchWork;
+    BatchWork* batch_work_ = nullptr;
+    bool ensure_batch_work(std::string& err);
+    void free_batch_work();
 };
 
 }  // namespace strata::core
