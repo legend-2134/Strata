@@ -114,9 +114,8 @@ __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict_
             c = cos_tab[toff + i];
             s = sin_tab[toff + i];
         } else {
-            const float theta_extrap = (float) mp * powf(theta_scale, (float) i);
-            rope_scaled_angle(theta_extrap, rk.freq_scale, rk.corr_low, rk.corr_high, rk.ext_factor, rk.attn_factor,
-                              i, c, s);
+            rope_scaled_angle_pos_f64(mp, theta_scale, rk.freq_scale, rk.corr_low, rk.corr_high, rk.ext_factor, rk.attn_factor,
+                                      i, c, s);
         }
         // THE PAIRING AND THE SIGNS COME FROM `rope_neox_pair`, shared with the indexer's pooling kernel.
         rope_neox_pair(xr[i], xr[half + i], c, s, orow[i], orow[half + i]);

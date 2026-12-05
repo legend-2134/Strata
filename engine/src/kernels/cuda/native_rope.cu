@@ -59,8 +59,7 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     }
     float c, s;
     if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
-        const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
-        rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+        rope_scaled_angle_pos_f64(mrope_pos(mtab, positions[row], pair), theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
     }
     const float a = x[start + pair], b = x[start + pair + n_rot / 2];
     out[start + pair] = a * c - b * s;
@@ -110,8 +109,7 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
 #endif
         float c, s;
         if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
-            const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
-            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+            rope_scaled_angle_pos_f64(mrope_pos(mtab, positions[row], pair), theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
         }
         float bs = b * s;
         float bc = b * c;

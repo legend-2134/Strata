@@ -4664,7 +4664,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         const char* v = std::getenv("STRATA_SM86_HC");
         return !(v != nullptr && v[0] == '0');
     }();
-    if (p2_hc_on && sm86_phase2_enabled() && a != nullptr && n_tok >= 1 && n_tok <= 24 &&
+    if (p2_hc_on && sm86_phase2_enabled() && a != nullptr && n_tok >= 1 && n_tok <= 32 &&
         a[0].q8_down == nullptr && a[0].q8_up == nullptr && a[0].s_down == nullptr && a[0].s_up == nullptr &&
         sm86_hc_2kernel_read(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0)) {
         return false;

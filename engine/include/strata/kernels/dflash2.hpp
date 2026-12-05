@@ -45,7 +45,7 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 /// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
 void df2_attention(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
-                   int nh = 32, int nkv = 8);
+                   int nh = 32, int nkv = 8, const float* rel_rope = nullptr);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
@@ -55,6 +55,8 @@ void df2_attention(const float* q, const uint16_t* kring, const uint16_t* vring,
 /// df2_rope_table with the inverse frequencies computed once (df2_rope_inv: the same double-precision pow per i), so a round pays no pow: the same table, bitwise.
 void df2_rope_inv(float theta, double* inv, void* stream);
 void df2_rope_table_inv(const int32_t* pos, int rows, const double* inv, float* table, void* stream);
+/// Phase 5.5: Precompute static [max_pos][2][64] window-relative RoPE cos/sin table once in double precision.
+void df2_rope_rel_table(float theta, int max_pos, float* rel_table, void* stream);
 /// Fill pos[i] = pos0 + i for i in 0..rows-1 on the device (async batched context updates without host sync).
 void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream);
 /// The same table computed on the host (double precision, bitwise the CUDA kernel up to sincosf): table [rows][2][64].  The SYCL port uses this one: a kernel with FP64 operations on an Arc Alchemist (IGC DP emulation) slows every later kernel of the process by 2x or more, so the drafter has no device FP64.
@@ -87,6 +89,10 @@ void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const 
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream);
+/// Phase 5.5: Window-relative block Q/K RMSNorm + RoPE (uses static rel_rope table at nctx + local_row; zero df2_rope_table_inv launch!).
+void df2_norm_rope_qk_rel(const float* q, const float* k, const float* gq, const float* gk, const float* rel_rope,
+                          const int32_t* anchor_pos, int window, float* qo, float* ko, int rows, int q_heads, int k_heads,
+                          float eps, void* stream);
 /// The context update's write: K (norm + rope) and V of `rows` rows into the head-major BF16 rings at slot pos[r] % slots.  With `tag` (int64 per slot) the slot is
 /// stamped (*epoch << 32 | pos) and the attention (same tag / epoch) ignores a slot whose stamp is not the position it expects.
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
@@ -108,7 +114,7 @@ void df2_kv_ring_batch_dev(const float* kin, const float* vin, const float* gk, 
 /// Phase 3.5: Batched multi-slot DFlash2 Tensor-Core attention (all `n_slots` slots in 2 launches per layer, graph-capturable!).
 void df2_attention_batch(const float* q, const Df2RingBatch* rb_dev, const float* kblk, const float* vblk,
                          const int32_t* anchor_pos, const int32_t* epochs, int n_slots, int ring_slots, int window,
-                         float* part_batch, void* xq, float* xd, void* stream, int nh, int nkv);
+                         float* part_batch, void* xq, float* xd, void* stream, int nh, int nkv, const float* rel_rope = nullptr);
 
 /// Phase 3 Step 5: Gather `ndraft_per_slot` draft rows (local rows 1..ndraft_per_slot) per active slot out of [n_slots][8][H] into contiguous [n_slots * ndraft_per_slot][H].
 void df2_gather_draft_rows(const float* fn, float* dst, int n_slots, int ndraft_per_slot, int H, void* stream);

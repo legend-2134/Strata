@@ -1283,6 +1283,14 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 if (second)
                     gu_grouped_t_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
                                                                     gate_up, (int) cap_entries);
+            if constexpr (kGroupPasses > 2)
+                if (max_group > 2 * GMAX)
+                    gu_grouped_t_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
+                                                                        gate_up, (int) cap_entries);
+            if constexpr (kGroupPasses > 3)
+                if (max_group > 3 * GMAX)
+                    gu_grouped_t_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
+                                                                        gate_up, (int) cap_entries);
         } else {
             gu_grouped_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up,
                                                        (int) cap_entries);
@@ -1290,6 +1298,14 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 if (second)
                     gu_grouped_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
                                                                   gate_up, (int) cap_entries);
+            if constexpr (kGroupPasses > 2)
+                if (max_group > 2 * GMAX)
+                    gu_grouped_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
+                                                                      gate_up, (int) cap_entries);
+            if constexpr (kGroupPasses > 3)
+                if (max_group > 3 * GMAX)
+                    gu_grouped_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
+                                                                      gate_up, (int) cap_entries);
         }
         check("moe_grouped_s2/gu", stream);
     }
@@ -1330,10 +1346,18 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 down_grouped_t_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
             if constexpr (kWide)
                 if (second) down_grouped_t_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+            if constexpr (kGroupPasses > 2)
+                if (max_group > 2 * GMAX) down_grouped_t_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+            if constexpr (kGroupPasses > 3)
+                if (max_group > 3 * GMAX) down_grouped_t_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
         } else {
             down_grouped_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
             if constexpr (kWide)
                 if (second) down_grouped_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+            if constexpr (kGroupPasses > 2)
+                if (max_group > 2 * GMAX) down_grouped_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+            if constexpr (kGroupPasses > 3)
+                if (max_group > 3 * GMAX) down_grouped_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
         }
         check("moe_grouped_s2/down", stream);
     }

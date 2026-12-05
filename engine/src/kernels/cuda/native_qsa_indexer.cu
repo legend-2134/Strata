@@ -131,8 +131,8 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         // through cos(0) - which is exactly what the queries are scaled by, so the top-k is unmoved.
                         float c, s;
                         if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
-                            const float theta_extrap = (pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair)) * powf(theta_scale, float(pair));
-                            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+                            const int eff_p = (pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair));
+                            rope_scaled_angle_pos_f64(eff_p, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
                         }
                         const float a = values[pair], z = values[pair + ROT / 2];
                         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
@@ -240,8 +240,8 @@ __device__ __forceinline__ float pooled_value(const float* values, int d, int ro
         // angle carries the mscale magnitude through cos(0) exactly as the single append's does.
         float c, s;
         if (!(TAB && rope_tab_cs(rt, zero_pos ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
-            const float theta_extrap = (zero_pos ? 0 : mrope_pos(mtab, rope_pos, pair)) * powf(theta_scale, float(pair));
-            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+            const int eff_p = (zero_pos ? 0 : mrope_pos(mtab, rope_pos, pair));
+            rope_scaled_angle_pos_f64(eff_p, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
         }
         const float a = values[pair], z = values[pair + ROT / 2];
         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;

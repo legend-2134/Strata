@@ -143,6 +143,9 @@ void sm86_dense_unregister(const void* key_ptr);
 /// High-level dispatch helpers for registered Phase 2 dense/LM-head tensors:
 bool sm86_try_dense_f32(const void* key_ptr, const float* x_f32, float* y_f32, int n_in, int n_out, int ncols,
                         void* stream);
+/// Phase 5.5: Fused Q6_K SoA LM Head + Per-CTA Top-16 extraction (zero full-vocab DRAM write/read!).
+bool sm86_try_q6k_topk16(const void* key_ptr, const float* x_f32, int n_in, int n_out, int ncols,
+                         const int32_t* idx_map, float* val_out, int32_t* tok_out, void* stream);
 bool sm86_try_shexp_gu_silu(const void* gate_key, const void* up_key, const float* x_f32, float* h_out,
                             int n_in, int n_ff, int ncols, void* stream);
 bool sm86_try_dequant_f16(const void* key_ptr, int64_t r0, int64_t n_rows, int64_t n_in, uint16_t* dst_f16,

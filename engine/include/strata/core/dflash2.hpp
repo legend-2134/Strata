@@ -237,6 +237,7 @@ private:
     uint16_t *kring_[8] = {}, *vring_[8] = {};   ///< fixed 2064-slot BF16 sliding window ring buffer (10.08 MiB/stream)
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128
     double* rope_inv_ = nullptr;   ///< theta^(-2 i / 128), once
+    float* rel_rope_ = nullptr;    ///< Phase 5.5: static [kRing][2][64] window-relative RoPE cos/sin table (1.01 MiB, shared across slots)
     cudaEvent_t ev_hs_[2] = {};     ///< the selector's projection runs beside the head
     uint8_t* xq_ = nullptr;         ///< the head's q8_1 activations
     uint8_t* xil_ = nullptr;        ///< their interleaved copy (the head's native_mmvq_il kernel, CUDA)

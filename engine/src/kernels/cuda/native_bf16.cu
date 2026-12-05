@@ -510,7 +510,14 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..STRATA_VERIFY_MAX_T rows, even n_in/ldx, aligned pointers");
+    if (n_tok > 16) {
+        for (int off = 0; off < n_tok; off += 16) {
+            const int chunk = (n_tok - off < 16) ? (n_tok - off) : 16;
+            bf16_gemv_fp32_mmvf_multi(x + (size_t) off * (size_t) ldx, ldx, w, y + (size_t) off * (size_t) ldy, ldy, n_in, n_out, chunk, stream);
+        }
+        return;
+    }
     const cudaStream_t st = (cudaStream_t) stream;
 #if !defined(__HIPCC__)
     if (bf16_tc_enabled() && n_tok >= 3 && n_tok <= 16 && (n_in & 127) == 0 && (n_out & 15) == 0 && n_out >= 128) {

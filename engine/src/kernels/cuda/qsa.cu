@@ -249,9 +249,8 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
             c = cos_tab[toff + d];
             s = sin_tab[toff + d];
         } else {
-            const float theta_extrap = (float) mp * powf(theta_scale, (float) d);
-            rope_scaled_angle(theta_extrap, rk.freq_scale, rk.corr_low, rk.corr_high, rk.ext_factor, rk.attn_factor,
-                              d, c, s);
+            rope_scaled_angle_pos_f64(mp, theta_scale, rk.freq_scale, rk.corr_low, rk.corr_high, rk.ext_factor, rk.attn_factor,
+                                      d, c, s);
         }
         // THE SAME `rope_neox_pair` THE STANDALONE ROPE KERNEL USES.  A second transcription of the pairing is
         // what this project keeps finding written down wrong.

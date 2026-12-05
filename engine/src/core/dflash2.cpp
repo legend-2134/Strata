@@ -53,7 +53,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
-    if (!blob_shared_) fr(blob_);
+    if (!blob_shared_) { fr(blob_); fr(rel_rope_); }
     fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
     for (int l = 0; l < 8; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
@@ -340,6 +340,13 @@ bool Dflash2Drafter::alloc(std::string& err) {
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
+    if (!rel_rope_) {
+        static const bool rel_rope_on = [] { const char* e = std::getenv("STRATA_DF2_REL_ROPE"); return !(e && e[0] == '0'); }();
+        if (rel_rope_on) {
+            if (!dev(&rel_rope_, (size_t) kRing * 128u)) { err = "dflash2: rel_rope table"; return false; }
+            kernels::df2_rope_rel_table(theta_, kRing, rel_rope_, nullptr);
+        }
+    }
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
@@ -511,7 +518,7 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const 
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, cs, xq, xd);
             stamp("gemm:kp");
-            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs, tag_, d_meta_ + 18);
+            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rel_rope_ ? nullptr : rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs, tag_, d_meta_ + 18);
             stamp("df2_kv_ring");
             if (fork_) cudaEventRecord(ev_ctx_[l], cs);   // layer l's keys and values are in the ring
         }
@@ -527,7 +534,7 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
     if (skip_part("ctx")) return true;
     try {
         const int tap_n = (int) taps_.size() * N_;
-        if (rope) df2_rope_table_inv(d_meta_ + 0, n, rope_inv_, rt_ctx_, cs);
+        if (rope && !rel_rope_) df2_rope_table_inv(d_meta_ + 0, n, rope_inv_, rt_ctx_, cs);
         stamp("df2_rope_table");
         df2_quant_rows(taps, tap_n, n, xqc_, xdc_, cs);
         stamp("df2_quant_rows");
@@ -551,7 +558,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
     using namespace kernels;
     try {
         const int B = kRows;
-        if (rope) df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
+        if (rope && !rel_rope_) df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
         stamp("df2_rope_table");
         embed_(d_meta_ + 24, B, h_, cs);
         stamp("embed_");
@@ -573,10 +580,13 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
             stamp("df2_conv_quant");
             if (!skip_part("qkvo")) gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, cs, xqp_, xdp_);
             stamp("gemm:qp");
-            if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
+            if (!skip_part("small")) {
+                if (rel_rope_) df2_norm_rope_qk_rel(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rel_rope_, d_meta_ + 17, window_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
+                else df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
+            }
             stamp("df2_norm_rope_qk");
             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
-            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, NH_, NKV_);
+            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, NH_, NKV_, rel_rope_);
             stamp("df2_attention");
             if (!skip_part("qkvo")) gemm({op.c_str()}, {o_}, B, cs, xqp_, xdp_);
             stamp("gemm:o_proj");
@@ -611,7 +621,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
         }
         if (!skip_part("head")) {
             if (p2_df2_head && kernels::sm86_try_dense_f32(head_w_, fn_ + N_, logits_, N_, (int) n_dvocab_, ndraft_, cs)) {
-                // Phase 2 zero-overhead 4-plane SoA Q6_K draft head directly from FP32 fn_!
+                // Phase 2 zero-spill 4-CTA/SM 4-plane SoA Q6_K draft head (826 GB/s!)
             } else {
                 // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
                 static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
@@ -655,7 +665,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err, bool fo
     if (slot_exec) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
-    kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block rows' tables in one launch, before the branches split
+    if (!rel_rope_) kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // skipped under Phase 5.5 Window-Relative RoPE!
     // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
     // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (STRATA_DF2_FORK=1 / 0 overrides)
 #if defined(STRATA_USE_HIP)
@@ -695,7 +705,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     N_ = parent.N_; L_ = parent.L_; NH_ = parent.NH_; NKV_ = parent.NKV_; HD_ = parent.HD_; I_ = parent.I_; window_ = parent.window_;
     group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_;
     taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
-    blob_ = parent.blob_; blob_shared_ = true;
+    blob_ = parent.blob_; blob_shared_ = true; rel_rope_ = parent.rel_rope_;
     return make_streams(err) && alloc(err);
 }
 
@@ -1138,12 +1148,12 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                     slot_cnt[s] = m;
                 }
                 if (need_kv) {
-                    kernels::df2_rope_table_inv(cb->pos, m, rope_inv_, cb->rt, cs_);
+                    if (!rel_rope_) kernels::df2_rope_table_inv(cb->pos, m, rope_inv_, cb->rt, cs_);
                     for (int l = 0; l < L_; ++l) {
                         const std::string p = "layers." + std::to_string(l) + ".";
                         const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
                         gemm({kp.c_str(), vp.c_str()}, {cb->kc, cb->vc}, m, cs_, cb->xqc, cb->xdc);
-                        kernels::df2_kv_ring(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, cb->rt,
+                        kernels::df2_kv_ring(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, rel_rope_ ? nullptr : cb->rt,
                                              kring_[l], vring_[l], kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
                     }
                     for (int i = 0; i < m; ++i)
@@ -1575,7 +1585,7 @@ bool Dflash2Drafter::draft_batch(const BatchDraftReq* reqs, int n_reqs, int ndra
     using namespace kernels;
     auto record_ctx_ops = [&](int ctx_rows) {
         const int tap_n = (int) taps_.size() * N_;
-        df2_rope_table_inv(d_ctx_pos, ctx_rows, rope_inv_, bw->rt_ctx, cs_);
+        if (!rel_rope_) df2_rope_table_inv(d_ctx_pos, ctx_rows, rope_inv_, bw->rt_ctx, cs_);
         df2_quant_rows(bw->taps, tap_n, ctx_rows, bw->xqc, bw->xdc, cs_);
         gemm({"fc.weight"}, {bw->fcy}, ctx_rows, cs_, bw->xqc, bw->xdc);
         df2_rms_quant(bw->fcy, f32("hidden_norm.weight"), nullptr, ctx_rows, N_, eps_, bw->xqc, bw->xdc, cs_);
@@ -1584,11 +1594,11 @@ bool Dflash2Drafter::draft_batch(const BatchDraftReq* reqs, int n_reqs, int ndra
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {bw->kc, bw->vc}, ctx_rows, cs_, bw->xqc, bw->xdc);
             df2_kv_ring_batch_dev(bw->kc, bw->vc, f32(p + "self_attn.k_norm.weight"), d_ctx_pos, d_ctx_slot,
-                                  bw->rt_ctx, bw->d_rings + l, kRing, ctx_rows, NKV_, eps_, cs_);
+                                  rel_rope_ ? nullptr : bw->rt_ctx, bw->d_rings + l, kRing, ctx_rows, NKV_, eps_, cs_);
         }
     };
     auto record_body_ops = [&]() {
-        df2_rope_table_inv(d_blk_pos, B_tot, rope_inv_, bw->rt_blk, cs_);
+        if (!rel_rope_) df2_rope_table_inv(d_blk_pos, B_tot, rope_inv_, bw->rt_blk, cs_);
         embed_(d_blk_toks, B_tot, bw->h, cs_);
         df2_rms_quant(bw->h, f32("layers.0.input_layernorm.weight"), bw->xn, B_tot, N_, eps_, bw->xqp, bw->xdp, cs_);
         const int dyn_stride = 4 * (N_ / group_);
@@ -1604,10 +1614,15 @@ bool Dflash2Drafter::draft_batch(const BatchDraftReq* reqs, int n_reqs, int ndra
             gemm({akp.c_str()}, {bw->dyn}, B_tot, cs_, bw->xqp, bw->xdp);
             df2_conv_quant(bw->xn, bw->dyn, dyn_stride, base_a, B_tot, N_, group_, bw->xqp, bw->xdp, cs_);
             gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {bw->q, bw->k, bw->v}, B_tot, cs_, bw->xqp, bw->xdp);
-            df2_norm_rope_qk(bw->q, bw->k, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
-                             bw->rt_blk, bw->qn, bw->kblk, B_tot, NH_, NKV_, eps_, cs_);
+            if (rel_rope_) {
+                df2_norm_rope_qk_rel(bw->q, bw->k, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
+                                     rel_rope_, d_anc_pos, window_, bw->qn, bw->kblk, B_tot, NH_, NKV_, eps_, cs_);
+            } else {
+                df2_norm_rope_qk(bw->q, bw->k, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
+                                 bw->rt_blk, bw->qn, bw->kblk, B_tot, NH_, NKV_, eps_, cs_);
+            }
             df2_attention_batch(bw->qn, bw->d_rings + l, bw->kblk, bw->v, d_anc_pos, d_epochs,
-                                A, kRing, window_, bw->part_batch, bw->xqp, bw->xdp, cs_, NH_, NKV_);
+                                A, kRing, window_, bw->part_batch, bw->xqp, bw->xdp, cs_, NH_, NKV_, rel_rope_);
             gemm({op.c_str()}, {bw->o}, B_tot, cs_, bw->xqp, bw->xdp);
             df2_conv_rms_quant(bw->o, bw->dyn + dyn_half, dyn_stride, base_a + 2 * N_, bw->h,
                                f32(p + "post_attention_layernorm.weight"), bw->xn, B_tot, N_, group_, eps_, bw->xqp, bw->xdp, cs_);

@@ -21945,7 +21945,7 @@ int main(int argc, char** argv) {
                     if (serve_tree_spec_cfg > 0) return serve_tree_spec_cfg;
                     if (cur_W == 1 && !was_probe) {
                         throttle_toks += 1;
-                        if (throttle_toks >= 32) { throttle_toks = 0; return 4; }
+                        if (throttle_toks >= 16) { throttle_toks = 0; return 4; }
                         return 1;
                     }
                     acc_ema = 0.85 * acc_ema + 0.15 * (double) accepted_toks;
@@ -22177,12 +22177,9 @@ int main(int argc, char** argv) {
                     ++rounds;
                     ++dec_windows; dec_T += round_W;
                     const bool done_req = eos || produced_n >= cap_now() || stop_req.load();
-                    if (!ver.gather_tree_taps(df2.landing(), df2.device(), acc_nodes, n_keep, df2.stream(), err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return 1;
-                    }
                     if (done_req) {
-                        if (!df2.context(df2.landing(), n_keep, p, err)) {
+                        if (!ver.gather_tree_taps(df2.landing(), df2.device(), acc_nodes, n_keep, df2.stream(), err) ||
+                            !df2.context(df2.landing(), n_keep, p, err)) {
                             std::printf("ERR %s\n", err.c_str());
                             return 1;
                         }
@@ -22201,22 +22198,28 @@ int main(int argc, char** argv) {
                         sfx_k = sfx.propose(sfx_want, sbuf.data());
                     }
                     if (cur_W == 1) {
-                        if (!df2.context_async(df2.landing(), n_keep, p, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        // Phase 5.5: Skip DFlash2 completely on W=1 step-down (true 5.71 ms floor; probes every 16 steps!)
                         have_tree = false;
-                    } else if (tree_sfx_on && sfx_k >= 3 && sfx.last_match() >= 6) {
-                        if (!df2.context_async(df2.landing(), n_keep, p, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                        tree_tok[0] = next_anchor; tree_par[0] = -1; tree_prob[0] = 1.0f;
-                        tree_n = 1 + sfx_k;
-                        for (int j = 0; j < sfx_k; ++j) { tree_tok[1 + j] = sbuf[(size_t) j]; tree_par[1 + j] = j; tree_prob[1 + j] = 1.0f; }
-                        have_tree = true;
                     } else {
-                        const int max_n = std::min(cur_W, serve_tree_max_b);
-                        if (!df2.draft_tree(df2.landing(), n_keep, p, next_anchor, max_n, min_child_p,
-                                            tree_tok, tree_par, tree_prob, &tree_n, err)) {
+                        if (!ver.gather_tree_taps(df2.landing(), df2.device(), acc_nodes, n_keep, df2.stream(), err)) {
                             std::printf("ERR %s\n", err.c_str());
                             return 1;
                         }
-                        have_tree = (tree_n > 1);
+                        if (tree_sfx_on && sfx_k >= 3 && sfx.last_match() >= 6) {
+                            if (!df2.context_async(df2.landing(), n_keep, p, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            tree_tok[0] = next_anchor; tree_par[0] = -1; tree_prob[0] = 1.0f;
+                            tree_n = 1 + sfx_k;
+                            for (int j = 0; j < sfx_k; ++j) { tree_tok[1 + j] = sbuf[(size_t) j]; tree_par[1 + j] = j; tree_prob[1 + j] = 1.0f; }
+                            have_tree = true;
+                        } else {
+                            const int max_n = std::min(cur_W, serve_tree_max_b);
+                            if (!df2.draft_tree(df2.landing(), n_keep, p, next_anchor, max_n, min_child_p,
+                                                tree_tok, tree_par, tree_prob, &tree_n, err)) {
+                                std::printf("ERR %s\n", err.c_str());
+                                return 1;
+                            }
+                            have_tree = (tree_n > 1);
+                        }
                     }
                     const Clock::time_point tw2 = Clock::now();
                     dt_run += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
@@ -24585,7 +24588,7 @@ int main(int argc, char** argv) {
                 if (tree_spec_cfg > 0) return tree_spec_cfg;
                 if (cur_W == 1 && !was_probe) {
                     throttle_toks += 1;
-                    if (throttle_toks >= 32) { throttle_toks = 0; return 4; }   // 32-token recovery probe at cheap W=4
+                    if (throttle_toks >= 16) { throttle_toks = 0; return 4; }   // 16-token recovery probe at cheap W=4
                     return 1;
                 }
                 acc_ema = 0.85 * acc_ema + 0.15 * (double) accepted_toks;
@@ -24792,44 +24795,42 @@ int main(int argc, char** argv) {
 
                 // Gather taps strictly along accepted_nodes[0..n_keep-1] -> advance 2K BF16 ring & build next tree
                 const int32_t next_anchor = emitted[n_keep - 1];
-                if (!ver.gather_tree_taps(df2.landing(), df2.device(), acc_nodes, n_keep, df2.stream(), err)) {
-                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                    return 1;
-                }
                 int sfx_k = 0;
                 if (tree_sfx_on && cur_W > 1) {
                     const int sfx_want = std::min(cur_W - 1, 7);   // depth <= 7
                     sfx_k = sfx.propose(sfx_want, sbuf.data());
                 }
                 if (cur_W == 1) {
-                    // Keep DFlash2 2K ring up-to-date asynchronously with zero draft block overhead
-                    if (!df2.context_async(df2.landing(), n_keep, p, err)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                        return 1;
-                    }
+                    // Phase 5.5: Skip DFlash2 completely on W=1 step-down (true 5.71 ms floor; probes every 16 steps!)
                     have_tree = false;
-                } else if (tree_sfx_on && sfx_k >= 3 && sfx.last_match() >= 6) {
-                    // Strong suffix match (>= 6 exact prompt tokens): fast 0-ms chain tree while updating DFlash2 2K ring asynchronously
-                    if (!df2.context_async(df2.landing(), n_keep, p, err)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                        return 1;
-                    }
-                    tree_tok[0] = next_anchor; tree_par[0] = -1; tree_prob[0] = 1.0f;
-                    tree_n = 1 + sfx_k;
-                    for (int j = 0; j < sfx_k; ++j) {
-                        tree_tok[1 + j] = sbuf[(size_t) j];
-                        tree_par[1 + j] = j;
-                        tree_prob[1 + j] = 1.0f;
-                    }
-                    have_tree = true;
                 } else {
-                    const int max_n = std::min(cur_W, tree_max_bucket);
-                    if (!df2.draft_tree(df2.landing(), n_keep, p, next_anchor, max_n, min_child_p,
-                                        tree_tok, tree_par, tree_prob, &tree_n, err)) {
+                    if (!ver.gather_tree_taps(df2.landing(), df2.device(), acc_nodes, n_keep, df2.stream(), err)) {
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                         return 1;
                     }
-                    have_tree = (tree_n > 1);
+                    if (tree_sfx_on && sfx_k >= 3 && sfx.last_match() >= 6) {
+                        // Strong suffix match (>= 6 exact prompt tokens): fast 0-ms chain tree while updating DFlash2 2K ring asynchronously
+                        if (!df2.context_async(df2.landing(), n_keep, p, err)) {
+                            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                            return 1;
+                        }
+                        tree_tok[0] = next_anchor; tree_par[0] = -1; tree_prob[0] = 1.0f;
+                        tree_n = 1 + sfx_k;
+                        for (int j = 0; j < sfx_k; ++j) {
+                            tree_tok[1 + j] = sbuf[(size_t) j];
+                            tree_par[1 + j] = j;
+                            tree_prob[1 + j] = 1.0f;
+                        }
+                        have_tree = true;
+                    } else {
+                        const int max_n = std::min(cur_W, tree_max_bucket);
+                        if (!df2.draft_tree(df2.landing(), n_keep, p, next_anchor, max_n, min_child_p,
+                                            tree_tok, tree_par, tree_prob, &tree_n, err)) {
+                            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                            return 1;
+                        }
+                        have_tree = (tree_n > 1);
+                    }
                 }
 
                 x = next_anchor;

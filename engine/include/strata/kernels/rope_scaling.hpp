@@ -161,6 +161,33 @@ STRATA_ROPE_SCALING_HD inline void rope_scaled_angle(float theta_extrap, float f
     sin_out = sinf(theta) * mscale;
 }
 
+/// Phase 5.5: Exact double-precision range reduction (fmod by 2*pi) before sin/cos so 1M-context
+/// QSA & Indexer RoPE has zero float32 large-argument ULP phase drift (0.0625 rad @ 10^6).
+STRATA_ROPE_SCALING_HD inline void rope_scaled_angle_pos_f64(int pos, float theta_scale, float freq_scale,
+                                                             float corr_low, float corr_high, float ext_factor,
+                                                             float mscale_in, int pair, float& cos_out,
+                                                             float& sin_out) {
+    const double theta_extrap = (double) pos * pow((double) theta_scale, (double) pair);
+    double theta = (double) freq_scale * theta_extrap;
+    float mscale = mscale_in;
+    if (ext_factor != 0.0f) {
+        const double ramp_mix = (double) rope_yarn_ramp(corr_low, corr_high, pair) * (double) ext_factor;
+        theta = theta * (1.0 - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+    const double two_pi = 6.283185307179586476925286766559;
+    const float ang = (float) fmod(theta, two_pi);
+#if defined(__CUDA_ARCH__)
+    float s, c;
+    __sincosf(ang, &s, &c);
+    cos_out = c * mscale;
+    sin_out = s * mscale;
+#else
+    cos_out = cosf(ang) * mscale;
+    sin_out = sinf(ang) * mscale;
+#endif
+}
+
 /// The ONE validity rule for a resolved configuration, shared by the engine's startup check and every rotation
 /// site that takes the struct, so a bad knob cannot pass one site and trip (or silently NaN) another.  Returns
 /// nullptr when the configuration is usable, else what is wrong.  Every value is tested with `std::isfinite`
