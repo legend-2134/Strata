@@ -4591,6 +4591,157 @@ block_scores_fp8_tc_kernel(const uint8_t* __restrict__ pooled_fp8, const uint16_
         }
     }
 }
+
+// Phase 5 Pillar 3: Full-tile K-in-A [16 blocks] x Q-in-B [8 queries] FP8 E4M3fn TC scorer for nq <= 8!
+//   - Zero wasted MMA rows (100% tile utilization vs 50% in TC_QT=16 -> 2x fewer HMMA.F32 instructions!).
+//   - NB_Q8 = 64 blocks/CTA (4 warps x 16 blocks/warp), 18.2 KiB SMEM (4 CTAs/SM), coalesced SMEM-staged stores!
+__global__ void __launch_bounds__(128, 4)
+block_scores_fp8_tc_q8_kernel(const uint8_t* __restrict__ pooled_fp8, const uint16_t* __restrict__ pooled_scale,
+                              const float* __restrict__ dead, const float* __restrict__ q_idx,
+                              const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
+                              float* __restrict__ out) {
+    constexpr int NB_Q8 = 64;
+    constexpr int QSTR = IDX_DIM + 8;       // 136 halves
+    constexpr int KSTR = IDX_DIM + 16;      // 144 bytes
+    union Smem {
+        struct {
+            __align__(16) uint8_t sK[NB_Q8][KSTR];   // 9,216 B
+            float sSc[NB_Q8];                        // 256 B
+        } k;
+        float sOut[8][NB_Q8 + 4];                    // 2,176 B (coalesced store staging!)
+    };
+    __shared__ __align__(16) __half sQ[IDX_HEADS][8][QSTR];   // 8,704 B
+    __shared__ __align__(16) Smem sm;
+    __shared__ int s_nbid[8];
+    __shared__ int s_nkv[8];
+    __shared__ float s_qmax[4];
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
+    if (t < 8) {
+        s_nbid[t] = (t < nq) ? steps[t * kStepCount + kStepNBid] : 0;
+        s_nkv[t]  = (t < nq) ? steps[t * kStepCount + kStepNKv]  : 0;
+    }
+    __syncthreads();
+    int hi_nbid = 0;
+    for (int i = 0; i < 8 && i < nq; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
+    if (blockIdx.x > 0 && ((int64_t) blockIdx.x * TC_ITER * NB_Q8 >= reach || (int64_t) blockIdx.x * TC_ITER * NB_Q8 >= hi_nbid)) {
+        return;
+    }
+
+    float qm = 0.0f;
+    for (int i = t; i < 8 * IDX_HEADS * IDX_DIM; i += 128) {
+        const int r = i / (IDX_HEADS * IDX_DIM);
+        if (r < nq) qm = fmaxf(qm, fabsf(q_idx[r * IDX_HEADS * IDX_DIM + (i % (IDX_HEADS * IDX_DIM))]));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    if (lane == 0) s_qmax[warp] = qm;
+    __syncthreads();
+    qm = fmaxf(fmaxf(s_qmax[0], s_qmax[1]), fmaxf(s_qmax[2], s_qmax[3]));
+    int qe = 0;
+    if (qm > 0.0f) frexpf(qm, &qe);
+    const float qup = ldexpf(1.0f, 4 - qe);
+    const float qdown = ldexpf(1.0f, qe - 4);
+
+    for (int i = t; i < 8 * IDX_HEADS * IDX_DIM; i += 128) {
+        const int r = i / (IDX_HEADS * IDX_DIM);
+        const int rem = i % (IDX_HEADS * IDX_DIM);
+        const int h = rem / IDX_DIM, d = rem % IDX_DIM;
+        const float v = (r < nq) ? q_idx[r * IDX_HEADS * IDX_DIM + rem] * qup : 0.0f;
+        sQ[h][r][d] = __float2half_rn(v);
+    }
+    __syncthreads();
+
+    const __half2 h2_256 = __floats2half2_rn(256.0f, 256.0f);
+    for (int it = 0; it < TC_ITER; ++it) {
+        const int64_t b0 = ((int64_t) blockIdx.x * TC_ITER + it) * NB_Q8;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        __syncthreads();
+        for (int i = t; i < NB_Q8 * (IDX_DIM / 16); i += 128) {
+            const int r = i >> 3, c = i & 7;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (b0 + r < hi_nbid) v = __ldg(reinterpret_cast<const uint4*>(pooled_fp8 + (b0 + r) * IDX_DIM) + c);
+            *reinterpret_cast<uint4*>(&sm.k.sK[r][c * 16]) = v;
+        }
+        if (t < NB_Q8) {
+            sm.k.sSc[t] = (b0 + t < hi_nbid) ? (__half2float(__ushort_as_half(__ldg(pooled_scale + b0 + t))) * qdown) : 0.0f;
+        }
+        __syncthreads();
+
+        float acc[IDX_HEADS][4];
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.0f;
+
+        const uint8_t* kr0 = &sm.k.sK[warp * 16 + gid][0];
+        const uint8_t* kr1 = &sm.k.sK[warp * 16 + gid + 8][0];
+#pragma unroll 4
+        for (int k0 = 0; k0 < IDX_DIM; k0 += 16) {
+            const __half2 h0 = fp8x2_to_h2(*reinterpret_cast<const uint16_t*>(kr0 + k0 + 2 * tig), h2_256);
+            const __half2 h1 = fp8x2_to_h2(*reinterpret_cast<const uint16_t*>(kr1 + k0 + 2 * tig), h2_256);
+            const __half2 h2 = fp8x2_to_h2(*reinterpret_cast<const uint16_t*>(kr0 + k0 + 2 * tig + 8), h2_256);
+            const __half2 h3 = fp8x2_to_h2(*reinterpret_cast<const uint16_t*>(kr1 + k0 + 2 * tig + 8), h2_256);
+            const uint32_t a[4] = {
+                *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3)
+            };
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const uint32_t b[2] = {
+                    *reinterpret_cast<const uint32_t*>(&sQ[h][gid][k0 + 2 * tig]),
+                    *reinterpret_cast<const uint32_t*>(&sQ[h][gid][k0 + 2 * tig + 8])
+                };
+                mma_f16_16816(acc[h], a, b);
+            }
+        }
+
+        const int bl0 = warp * 16 + gid, bl1 = bl0 + 8;
+        const float sc0 = sm.k.sSc[bl0], sc1 = sm.k.sSc[bl1];
+        float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            const float d00 = acc[h][0] * sc0, d01 = acc[h][1] * sc0;
+            const float d10 = acc[h][2] * sc1, d11 = acc[h][3] * sc1;
+            s00 += d00 > 0.0f ? d00 : 0.0f;
+            s01 += d01 > 0.0f ? d01 : 0.0f;
+            s10 += d10 > 0.0f ? d10 : 0.0f;
+            s11 += d11 > 0.0f ? d11 : 0.0f;
+        }
+        __syncthreads();
+        sm.sOut[2 * tig + 0][bl0] = s00;
+        sm.sOut[2 * tig + 1][bl0] = s01;
+        sm.sOut[2 * tig + 0][bl1] = s10;
+        sm.sOut[2 * tig + 1][bl1] = s11;
+        __syncthreads();
+        for (int q = warp; q < (int) nq; q += 4) {
+            const int nb = s_nbid[q];
+            if (b0 + lane < nb) out[(size_t) q * max_blocks + b0 + lane] = sm.sOut[q][lane];
+            if (b0 + 32 + lane < nb) out[(size_t) q * max_blocks + b0 + 32 + lane] = sm.sOut[q][32 + lane];
+        }
+    }
+
+    if (blockIdx.x == 0) {
+        const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+        for (int r = warp; r < (int) nq; r += 4) {
+            const int64_t nb = s_nbid[r];
+            if (nb < max_blocks) {
+                const float* q = q_idx + (size_t) r * IDX_HEADS * IDX_DIM + lane * 4;
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+                    float d = kd.x * q4.x + kd.y * q4.y + kd.z * q4.z + kd.w * q4.w;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                if (lane == 0) {
+                    if (s_nkv[r] % R != 0) score += 1e9f;
+                    out[(size_t) r * max_blocks + nb] = score;
+                }
+            }
+        }
+    }
+}
 #endif
 
 // Phase 2b/3: Vectorized uint4 (16x FP8) + half2 __hfma2 multi-stream (--batch 8 / M<=16) FP8 scorer!
@@ -4744,10 +4895,17 @@ bool qsa_block_scores_fp8_tc(const uint8_t* pooled_fp8, const uint16_t* pooled_s
     }
     if (cc[dev] < 80) return false;
     const int64_t reach = (active_blocks > 0 && active_blocks < max_blocks) ? active_blocks : max_blocks;
-    const unsigned gx = (unsigned) std::max<int64_t>(1, (reach + TC_NB * TC_ITER - 1) / (TC_NB * TC_ITER));
-    const unsigned gy = (unsigned) ((nq + TC_QT - 1) / TC_QT);
-    block_scores_fp8_tc_kernel<<<dim3(gx, gy), 128, 0, (cudaStream_t) stream>>>(
-        pooled_fp8, pooled_scale, dead, q_idx, steps, nq, max_blocks, reach, scores);
+    if (nq <= 8) {
+        constexpr int64_t kNbQ8 = 64;
+        const unsigned gx = (unsigned) std::max<int64_t>(1, (reach + kNbQ8 * TC_ITER - 1) / (kNbQ8 * TC_ITER));
+        block_scores_fp8_tc_q8_kernel<<<dim3(gx, 1u), 128, 0, (cudaStream_t) stream>>>(
+            pooled_fp8, pooled_scale, dead, q_idx, steps, nq, max_blocks, reach, scores);
+    } else {
+        const unsigned gx = (unsigned) std::max<int64_t>(1, (reach + TC_NB * TC_ITER - 1) / (TC_NB * TC_ITER));
+        const unsigned gy = (unsigned) ((nq + TC_QT - 1) / TC_QT);
+        block_scores_fp8_tc_kernel<<<dim3(gx, gy), 128, 0, (cudaStream_t) stream>>>(
+            pooled_fp8, pooled_scale, dead, q_idx, steps, nq, max_blocks, reach, scores);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_fp8_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;

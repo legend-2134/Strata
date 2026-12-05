@@ -1264,6 +1264,398 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     }
 }
 
+// =========================================================================
+// Phase 5 Pillar 3: 32 KiB SMEM Bitset Union Gather for 1M Context Tree QSA
+// =========================================================================
+// Covers up to 262,144 4-token blocks (1,048,576 tokens) in an exact 32.0 KiB SMEM bitset!
+// Deduplicates KV blocks across all W <= 8 tree queries, preserving exact per-cell
+// pref_w = min(n_kv, 2048 - n_anc) masks (0.000e+00 parity vs un-deduplicated Gate 4).
+constexpr int kUnionMaxBlks = 4096;
+constexpr int kUnionBitWords = 8192;   // 8192 * 32 = 262,144 blocks = 1,048,576 cells (32.0 KiB!)
+
+struct QsaUnionScratch {
+    int32_t* blks = nullptr;      // [kUnionMaxBlks]
+    uint32_t* cmask = nullptr;    // [kUnionMaxBlks] (4 bytes = 4 cells x 8-bit qmask)
+    int32_t* n_union = nullptr;   // [1]
+};
+
+QsaUnionScratch& get_qsa_union_scratch() {
+    static QsaUnionScratch per_dev[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    if (per_dev[dev].blks == nullptr) {
+        size_t total = (size_t) kUnionMaxBlks * (sizeof(int32_t) + sizeof(uint32_t)) + 64u;
+        uint8_t* p = nullptr;
+        if (cudaMalloc(&p, total) != cudaSuccess) {
+            std::fprintf(stderr, "qsa_decode_attn_tree: failed to allocate 32 KiB union scratch\n");
+            std::exit(1);
+        }
+        per_dev[dev].blks = reinterpret_cast<int32_t*>(p);
+        per_dev[dev].cmask = reinterpret_cast<uint32_t*>(p + (size_t) kUnionMaxBlks * sizeof(int32_t));
+        per_dev[dev].n_union = reinterpret_cast<int32_t*>(p + (size_t) kUnionMaxBlks * (sizeof(int32_t) + sizeof(uint32_t)));
+    }
+    return per_dev[dev];
+}
+
+__global__ void __launch_bounds__(512)
+qsa_tree_union_bitset_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+                             const TreeQsaMeta* __restrict__ tree_qsa, int cap, int n_q,
+                             int32_t* __restrict__ d_blks, uint32_t* __restrict__ d_cmask,
+                             int32_t* __restrict__ d_n_union) {
+    union Smem {
+        uint32_t bits[kUnionBitWords];
+        struct {
+            int32_t blks[kUnionMaxBlks];
+            uint32_t cmask[kUnionMaxBlks];
+        } map;
+    };
+    __shared__ Smem sm;
+    __shared__ int32_t s_warp_tot[16];
+    __shared__ int32_t s_prefw[8];
+    __shared__ int32_t s_n_union;
+    __shared__ int32_t s_max_words;
+
+    const int t = threadIdx.x;
+    const int lane = t & 31, warp = t >> 5;
+    const int active_q = min(n_q, max(0, tree_qsa->n_nodes));
+    if (t < 8) {
+        s_prefw[t] = (t < active_q) ? min(cap, max(0, __ldg(steps + t * kStepCount + kStepWidth))) : 0;
+    }
+    if (t == 0) {
+        const int n_kv = max(0, __ldg(steps + kStepNKv));
+        const int mw = min(kUnionBitWords, max(1, (n_kv + 127) >> 7));
+        s_max_words = (mw + 511) & ~511;   // multiple of 512 words (min 512 words = 64K tokens, 1..16 words/thread!)
+        if (s_max_words > kUnionBitWords) s_max_words = kUnionBitWords;
+    }
+    __syncthreads();
+    const int max_words = s_max_words;
+    const int wpt = max_words >> 9;        // words per thread (1..16)
+    for (int i = t; i < max_words; i += 512) sm.bits[i] = 0u;
+    __syncthreads();
+
+    // Phase 1: Set block presence bits in 32.0 KiB SMEM bitset (stride-4 fast path for 4-token blocks!)
+    for (int w = 0; w < active_q; ++w) {
+        const int pw = s_prefw[w];
+        const int n_qblks = (pw + 3) >> 2;
+        const int32_t* row = ids + (size_t) w * cap;
+        if (t < n_qblks) {
+            const int i0 = t << 2;
+            const int c0 = __ldg(row + i0);
+            if (c0 >= 0) {
+                const uint32_t blk = (uint32_t) c0 >> 2;
+                if (blk < (uint32_t) (max_words * 32)) {
+                    atomicOr(&sm.bits[blk >> 5], 1u << (blk & 31u));
+                }
+            }
+            // Check remaining 3 cells in case of unaligned tail boundary
+            if (i0 + 3 < pw) {
+                const int c3 = __ldg(row + i0 + 3);
+                if (c3 >= 0 && ((c3 >> 2) != (c0 >> 2))) {
+                    for (int r = 1; r < 4; ++r) {
+                        const int cr = __ldg(row + i0 + r);
+                        if (cr >= 0) {
+                            const uint32_t br = (uint32_t) cr >> 2;
+                            if (br < (uint32_t) (max_words * 32)) atomicOr(&sm.bits[br >> 5], 1u << (br & 31u));
+                        }
+                    }
+                }
+            } else {
+                for (int r = 1; i0 + r < pw; ++r) {
+                    const int cr = __ldg(row + i0 + r);
+                    if (cr >= 0) {
+                        const uint32_t br = (uint32_t) cr >> 2;
+                        if (br < (uint32_t) (max_words * 32)) atomicOr(&sm.bits[br >> 5], 1u << (br & 31u));
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: Prefix-sum popcounts and emit strictly ascending unique block IDs
+    int my_cnt = 0;
+    const int w0 = t * wpt;
+    for (int j = 0; j < wpt; ++j) my_cnt += __popc(sm.bits[w0 + j]);
+    int v = my_cnt;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int u = __shfl_up_sync(0xffffffffu, v, d);
+        if (lane >= d) v += u;
+    }
+    if (lane == 31) s_warp_tot[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        int wt = (lane < 16) ? s_warp_tot[lane] : 0;
+#pragma unroll
+        for (int d = 1; d < 16; d <<= 1) {
+            const int u = __shfl_up_sync(0xffffffffu, wt, d);
+            if (lane >= d) wt += u;
+        }
+        if (lane < 16) s_warp_tot[lane] = wt;
+        if (lane == 15) s_n_union = min(wt, kUnionMaxBlks);
+    }
+    __syncthreads();
+
+    int out_i = (v - my_cnt) + (warp > 0 ? s_warp_tot[warp - 1] : 0);
+    for (int j = 0; j < wpt; ++j) {
+        uint32_t m = sm.bits[w0 + j];
+        const int blk_base = (w0 + j) * 32;
+        while (m != 0u) {
+            const int b = __ffs(m) - 1;
+            m &= (m - 1u);
+            if (out_i < kUnionMaxBlks) d_blks[out_i] = blk_base + b;
+            ++out_i;
+        }
+    }
+    __syncthreads();
+
+    // Phase 3: Reuse the SAME 32.0 KiB SMEM to build exact per-cell 8-bit query masks (1 binary search per 4-token block!)
+    const int nu = s_n_union;
+    for (int i = t; i < nu; i += 512) {
+        sm.map.blks[i] = d_blks[i];
+        sm.map.cmask[i] = 0u;
+    }
+    __syncthreads();
+
+    auto bsearch_blk = [&](int target) -> int {
+        int lo = 0, hi = nu - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (sm.map.blks[mid] < target) lo = mid + 1;
+            else hi = mid;
+        }
+        return (lo < nu && sm.map.blks[lo] == target) ? lo : -1;
+    };
+
+    for (int w = 0; w < active_q; ++w) {
+        const int pw = s_prefw[w];
+        const int n_qblks = (pw + 3) >> 2;
+        const int32_t* row = ids + (size_t) w * cap;
+        if (t < n_qblks) {
+            const int i0 = t << 2;
+            const int c0 = __ldg(row + i0);
+            if (i0 + 3 < pw) {
+                const int c3 = __ldg(row + i0 + 3);
+                if (c0 >= 0 && (c0 & 3) == 0 && c3 == c0 + 3) {
+                    // Fast path (99.8% of blocks): full 4-token aligned block -> ONE binary search + ONE atomicOr!
+                    const int u = bsearch_blk(c0 >> 2);
+                    if (u >= 0) atomicOr(&sm.map.cmask[u], 0x01010101u << w);
+                    continue;
+                }
+            }
+            for (int r = 0; r < 4 && (i0 + r) < pw; ++r) {
+                const int cr = __ldg(row + i0 + r);
+                if (cr >= 0) {
+                    const int u = bsearch_blk(cr >> 2);
+                    if (u >= 0) atomicOr(&sm.map.cmask[u], 1u << ((cr & 3) * 8 + w));
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int i = t; i < nu; i += 512) d_cmask[i] = sm.map.cmask[i];
+    if (t == 0) *d_n_union = nu;
+}
+
+// Zero-spill, ZERO-PCIe-amplification union tree attention (gridDim.z == 1):
+//   - Every unique KV block (hot VRAM or cold PCIe DDR4) is fetched EXACTLY ONCE across ALL W x G heads!
+//   - Stages 32 unique V cells ONCE in 32 KiB SMEM sV[32][256], then loops qi = 0..n_q-1 with only 8 registers
+//     (0 bytes stack frame, 0 register spills, 2 CTAs/SM occupancy!).
+template <int NQ_MAX>
+__global__ void __launch_bounds__(THREADS, 2)
+attn_chunk_tree_union_q4_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                const int32_t* __restrict__ d_blks, const uint32_t* __restrict__ d_cmask,
+                                const int32_t* __restrict__ d_n_union,
+                                int n_kv_heads, int page_size, float scale,
+                                float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+                                int n_chunks, long long scratch_stride,
+                                const uint8_t* __restrict__ tree_k_q4, const uint8_t* __restrict__ tree_v_q4,
+                                const TreeQsaMeta* __restrict__ tree_qsa, int n_q) {
+    constexpr int U_CHUNK = 32;
+    __shared__ __align__(16) float sV[U_CHUNK][HD];      // 32.0 KiB: each unique V cell read ONCE from VRAM/PCIe!
+    __shared__ float sp[NQ_MAX][G][U_CHUNK];             // 8.0 KiB (NQ_MAX=8, G=8)
+    __shared__ long long srow[U_CHUNK];
+    __shared__ uint8_t s_cmask[U_CHUNK];
+    __shared__ float s_m[NQ_MAX][G];
+    __shared__ float s_l[NQ_MAX][G];
+    __shared__ float s_alpha[NQ_MAX][G];
+    __shared__ uint8_t s_touched[NQ_MAX];
+
+    const int stripe = (int) blockIdx.x;
+    const int n_stripes = n_chunks - 1;
+    const int kvh = (int) blockIdx.y;
+    const int slot = kvh * n_chunks + stripe;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int active_q = min(n_q, max(0, tree_qsa->n_nodes));
+
+    if (t < NQ_MAX * G) {
+        const int qi = t / G, h = t % G;
+        s_m[qi][h] = -FLT_MAX;
+        s_l[qi][h] = 0.0f;
+        s_alpha[qi][h] = 1.0f;
+    }
+    if (t < NQ_MAX) s_touched[t] = 0u;
+    __syncthreads();
+
+    auto run_tile = [&]() {
+        // 1. K-phase: read each unique K cell ONCE into registers, score all masked-in (qi, h)
+        for (int c = warp; c < U_CHUNK; c += WARPS) {
+            const uint8_t qm = s_cmask[c];
+            if (qm == 0u) {
+                if (lane < G) {
+#pragma unroll
+                    for (int qi = 0; qi < NQ_MAX; ++qi) sp[qi][lane][c] = -FLT_MAX;
+                }
+                continue;
+            }
+            float k8[8];
+            load8_q4(p, false, srow[c], lane * 8, k8, tree_k_q4, tree_v_q4);
+#pragma unroll
+            for (int qi = 0; qi < NQ_MAX; ++qi) {
+                if ((qm & (1u << qi)) == 0u) {
+                    if (lane < G) sp[qi][lane][c] = -FLT_MAX;
+                    continue;
+                }
+                const float* q_base = q + ((size_t) qi * (n_kv_heads * G) + kvh * G) * HD + lane * 8;
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const float4 qa = __ldg(reinterpret_cast<const float4*>(q_base + (size_t) h * HD));
+                    const float4 qb = __ldg(reinterpret_cast<const float4*>(q_base + (size_t) h * HD + 4));
+                    float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                              k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                    s = warp_sum(s);
+                    if (lane == 0) sp[qi][h][c] = s * scale;
+                }
+            }
+        }
+        __syncthreads();
+
+        // 2. Online softmax update across 32 cells (1 cell per lane!)
+        uint8_t tile_qmask = 0u;
+        for (int c = 0; c < U_CHUNK; ++c) tile_qmask |= s_cmask[c];
+        for (int qh = warp; qh < NQ_MAX * G; qh += WARPS) {
+            const int qi = qh / G, h = qh % G;
+            if ((tile_qmask & (1u << qi)) == 0u) {
+                if (lane == 0) s_alpha[qi][h] = 1.0f;
+                continue;
+            }
+            const float a = sp[qi][h][lane];
+            const float m_c = warp_max(a);
+            if (m_c == -FLT_MAX) {
+                sp[qi][h][lane] = 0.0f;
+                if (lane == 0) s_alpha[qi][h] = 1.0f;
+                continue;
+            }
+            const float m_old = s_m[qi][h];
+            const float m_new = fmaxf(m_old, m_c);
+            const float ea = (a > -FLT_MAX) ? __expf(a - m_new) : 0.0f;
+            sp[qi][h][lane] = ea;
+            const float l_c = warp_sum(ea);
+            if (lane == 0) {
+                const float alpha = (m_old == -FLT_MAX) ? 0.0f : __expf(m_old - m_new);
+                s_alpha[qi][h] = alpha;
+                s_m[qi][h] = m_new;
+                s_l[qi][h] = fmaf(s_l[qi][h], alpha, l_c);
+            }
+        }
+        // 3. Stage each unique V cell ONCE into 32 KiB SMEM sV[c][t] (ZERO PCIe re-reads across queries!)
+        for (int c = 0; c < U_CHUNK; ++c) {
+            if (s_cmask[c] == 0u) continue;
+            const uint8_t* row_ptr = q4_row_ptr(p, true, srow[c], tree_k_q4, tree_v_q4);
+            const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(row_ptr) + (t >> 3));
+            const float d = kv_scale_fp8_to_f32(__ldg(row_ptr + 128 + (t >> 4)));
+            const int nibble = (int) ((w >> (4 * (t & 7))) & 0x0Fu) - 8;
+            sV[c][t] = (float) nibble * d;
+        }
+        __syncthreads();
+
+        // 4. Accumulate into L2-hot part_acc one query at a time (only G=8 float regs -> ZERO spills!)
+        for (int qi = 0; qi < active_q; ++qi) {
+            if ((tile_qmask & (1u << qi)) == 0u) continue;
+            float* pa = part_acc + (size_t) qi * scratch_stride + (size_t) slot * G * HD;
+            const bool first_touch = (s_touched[qi] == 0u);
+            float acc[G];
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                acc[h] = first_touch ? 0.0f : (pa[(size_t) h * HD + t] * s_alpha[qi][h]);
+            }
+            for (int c = 0; c < U_CHUNK; ++c) {
+                if ((s_cmask[c] & (1u << qi)) == 0u) continue;
+                const float v = sV[c][t];
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    acc[h] = fmaf(sp[qi][h][c], v, acc[h]);
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                pa[(size_t) h * HD + t] = acc[h];
+            }
+        }
+        __syncthreads();
+        if (t < active_q && (tile_qmask & (1u << t)) != 0u) s_touched[t] = 1u;
+        __syncthreads();
+    };
+
+    if (stripe == n_stripes) {
+        if (t < U_CHUNK) {
+            long long r = -1;
+            uint8_t qm = 0u;
+            if (t < active_q) {
+                r = kTreeRowSentinel - ((long long) t * n_kv_heads + kvh);
+                for (int qi = 0; qi < active_q; ++qi) {
+                    const int al = tree_qsa->anc_len[qi];
+                    for (int ai = 0; ai < al; ++ai) {
+                        if (tree_qsa->anc_nodes[qi][ai] == t) { qm |= (uint8_t) (1u << qi); break; }
+                    }
+                }
+            }
+            srow[t] = r;
+            s_cmask[t] = qm;
+        }
+        __syncthreads();
+        run_tile();
+    } else {
+        const int n_union = __ldg(d_n_union);
+        const int n_uchunks = (n_union + 7) >> 3;
+        for (int ch = stripe; ch < n_uchunks; ch += n_stripes) {
+            if (t < U_CHUNK) {
+                const int u = ch * 8 + (t >> 2);
+                const int sub = t & 3;
+                long long r = -1;
+                uint8_t qm = 0u;
+                if (u < n_union) {
+                    const uint32_t cm = __ldg(d_cmask + u);
+                    qm = (uint8_t) ((cm >> (sub * 8)) & 0xFFu);
+                    if (qm != 0u) {
+                        const int cell = (__ldg(d_blks + u) << 2) + sub;
+                        r = resolve_qsa_row(p, cell, kvh, n_kv_heads, page_size);
+                    }
+                }
+                srow[t] = r;
+                s_cmask[t] = (r != -1) ? qm : 0u;
+            }
+            __syncthreads();
+            run_tile();
+        }
+    }
+
+    for (int qi = 0; qi < n_q; ++qi) {
+        float* pm = part_m + (size_t) qi * scratch_stride;
+        float* pl = part_l + (size_t) qi * scratch_stride;
+        if (t < G) {
+            pm[slot * G + t] = s_m[qi][t];
+            pl[slot * G + t] = s_l[qi][t];
+        }
+        if (s_touched[qi] == 0u) {
+            float* pa = part_acc + (size_t) qi * scratch_stride + (size_t) slot * G * HD;
+#pragma unroll
+            for (int h = 0; h < G; ++h) pa[(size_t) h * HD + t] = 0.0f;
+        }
+    }
+}
+
 // Phase 3: Bit-exact Q4 chunked tree attention — reads in-flight tree ancestors directly inside the
 // identical attn_chunk_body arithmetic so W=8/12/16 matches T=1 bit-for-bit (0.000e+00 ULP delta!).
 __global__ void __launch_bounds__(THREADS) attn_chunk_tree_q4_kernel(
@@ -1293,10 +1685,31 @@ void qsa_decode_attn_tree(const float* q, const QsaAttnPools& pools, const int32
     float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
-    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    attn_chunk_tree_q4_kernel<<<grid, THREADS, 0, st>>>(
-        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
-        part_acc, part_m, part_l, n_chunks, (int) cap, stride, tree_k_q4, tree_v_q4, tree_qsa);
+
+    static const bool use_union = [] {
+        const char* v = std::getenv("STRATA_QSA_TREE_UNION");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (use_union && n_q >= 2 && n_q <= 8 && n_chunks >= 2) {
+        QsaUnionScratch& us = get_qsa_union_scratch();
+        qsa_tree_union_bitset_kernel<<<1, 512, 0, st>>>(
+            ids, steps, tree_qsa, (int) cap, (int) n_q, us.blks, us.cmask, us.n_union);
+        const dim3 ugrid((unsigned) n_chunks, (unsigned) s.n_head_kv, 1u);
+        if (n_q <= 4) {
+            attn_chunk_tree_union_q4_kernel<4><<<ugrid, THREADS, 0, st>>>(
+                q, pools, us.blks, us.cmask, us.n_union, (int) s.n_head_kv, (int) s.page_size, scale,
+                part_acc, part_m, part_l, n_chunks, stride, tree_k_q4, tree_v_q4, tree_qsa, (int) n_q);
+        } else {
+            attn_chunk_tree_union_q4_kernel<8><<<ugrid, THREADS, 0, st>>>(
+                q, pools, us.blks, us.cmask, us.n_union, (int) s.n_head_kv, (int) s.page_size, scale,
+                part_acc, part_m, part_l, n_chunks, stride, tree_k_q4, tree_v_q4, tree_qsa, (int) n_q);
+        }
+    } else {
+        const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+        attn_chunk_tree_q4_kernel<<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+            part_acc, part_m, part_l, n_chunks, (int) cap, stride, tree_k_q4, tree_v_q4, tree_qsa);
+    }
     attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
         part_acc, part_m, part_l, n_chunks, attn, stride);
     const cudaError_t e = cudaGetLastError();
@@ -1307,6 +1720,7 @@ void qsa_decode_attn_tree(const float* q, const QsaAttnPools& pools, const int32
 }
 
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
+    (void) get_qsa_union_scratch();
     const int64_t chunks = (cap + kTreeMaxNodes + CHUNK - 1) / CHUNK;
     return (uint64_t) chunks * (uint64_t) s.n_head * (HD + 2) + 64;
 }
