@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 
-PY = "/home/qwen/vllm-env/bin/python3"
+PY = os.environ.get("PYTHON_BIN", sys.executable)
 DIR = os.path.dirname(os.path.abspath(__file__))
-TMP_DIR = "/home/qwen/.cache/strata-nvme/distill_tmp"
+DATA_DIR = os.environ.get("STRATA_DATA_DIR", "./data")
+TMP_DIR = os.environ.get("STRATA_DISTILL_TMP", os.path.expanduser("~/.cache/strata-nvme/distill_tmp"))
 TABLES = os.path.join(TMP_DIR, "heretic_frozen_full248k_tables.pt")
-BF16_SF = "/home/qwen/.cache/strata-nvme/radixark-dflash2-bf16/model.safetensors"
-TEMPLATE_PACK = "/home/qwen/src/Strata-data/dflash2/qwen4-35b-a3b-dflash2-stock.q8_0.pack"
-FINAL_PACK = "/home/qwen/src/Strata-data/dflash2/qwen4-35b-a3b-dflash2-apex.q8_0.pack"
-FINAL_GATE = "/home/qwen/src/Strata-data/dflash2/qwen4-35b-a3b-l23-gate.bin"
+BF16_SF = os.environ.get("DFLASH2_BF16_SAFETENSORS", os.path.join(TMP_DIR, "radixark-dflash2-bf16/model.safetensors"))
+TEMPLATE_PACK = os.environ.get("DFLASH2_TEMPLATE_PACK", os.path.join(DATA_DIR, "dflash2/qwen4-35b-a3b-dflash2-stock.q8_0.pack"))
+FINAL_PACK = os.environ.get("DFLASH2_FINAL_PACK", os.path.join(DATA_DIR, "dflash2/qwen4-35b-a3b-dflash2-apex.q8_0.pack"))
+FINAL_GATE = os.environ.get("DFLASH2_FINAL_GATE", os.path.join(DATA_DIR, "dflash2/qwen4-35b-a3b-l23-gate.bin"))
 
 
 def free_gib() -> float:

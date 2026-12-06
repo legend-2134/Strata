@@ -48,8 +48,8 @@ RECORD_DTYPE = np.dtype([
 ])
 assert RECORD_DTYPE.itemsize == 10528
 
-GGUF_PATH = "/home/qwen/models/qwen4-35b-a3b-heretic-iq3m/Qwen4-35B-A3B-Heretic-IQ3_M.gguf"
-GGUF_PY_DIR = "/home/qwen/src/Strata/third_party/llama.cpp/gguf-py"
+GGUF_PATH = os.environ.get("GGUF_PATH", "./Qwen4-35B-A3B-Heretic-IQ3_M.gguf")
+GGUF_PY_DIR = os.environ.get("GGUF_PY_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../third_party/llama.cpp/gguf-py"))
 
 
 def load_or_build_full_tables(cache_path: str) -> Tuple[torch.Tensor, torch.Tensor]:

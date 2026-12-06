@@ -2,11 +2,11 @@
 // Content-addressed 16K-token NVMe prefix + exact FP32 GDN recurrent state checkpointing.
 //
 // Safety invariants:
-//   - Lives ONLY on the 1 TB NVMe SSD (/home/qwen/.cache/strata-nvme/prefix16k/ by default).
-//     Strictly refuses any path under /mnt/archive (banned 10 TB SATA HDD).
+//   - Defaults to $STRATA_NVME_PREFIX_DIR (or $XDG_CACHE_HOME/strata-nvme/prefix16k,
+//     $HOME/.cache/strata-nvme/prefix16k on POSIX, %LOCALAPPDATA%/strata-nvme/prefix16k on Windows).
 //   - Hard LRU cache cap: <= 16 GiB across all checkpoint files.
-//   - Runtime statvfs("/") guard: evicts oldest LRU files before write and REFUSES writes
-//     whenever free space on the target filesystem is < 25 GiB.
+//   - Runtime free-space guard (std::filesystem::space): evicts oldest LRU files before write
+//     and refuses writes whenever free space on the target filesystem is < 25 GiB.
 #pragma once
 
 #include "strata/core/layer.hpp"
@@ -27,10 +27,6 @@
 #include <filesystem>
 #include <string>
 #include <vector>
-
-#if !defined(_WIN32)
-#include <sys/statvfs.h>
-#endif
 
 namespace strata::core {
 
@@ -67,10 +63,23 @@ inline bool is_banned_hdd_path(const std::string& p) {
     return p.rfind("/mnt/archive", 0) == 0;
 }
 
+inline std::string default_cache_dir() {
+#if defined(_WIN32)
+    if (const char* la = std::getenv("LOCALAPPDATA"); la != nullptr && la[0] != '\0')
+        return std::string(la) + "\\strata-nvme\\prefix16k";
+    return ".strata-nvme-prefix16k";
+#else
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] != '\0')
+        return std::string(xdg) + "/strata-nvme/prefix16k";
+    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0')
+        return std::string(home) + "/.cache/strata-nvme/prefix16k";
+    return "/tmp/strata-nvme-prefix16k";
+#endif
+}
+
 inline std::string cache_dir() {
     const char* env = std::getenv("STRATA_NVME_PREFIX_DIR");
-    std::string dir = (env != nullptr && env[0] != '\0') ? std::string(env)
-                                                         : "/home/qwen/.cache/strata-nvme/prefix16k";
+    std::string dir = (env != nullptr && env[0] != '\0') ? std::string(env) : default_cache_dir();
     if (is_banned_hdd_path(dir)) {
         std::fprintf(stderr, "strata nvme-prefix: REFUSING banned HDD path %s\n", dir.c_str());
         return {};
@@ -84,11 +93,9 @@ inline bool enabled() {
 }
 
 inline uint64_t fs_free_bytes(const std::string& dir) {
-#if !defined(_WIN32)
-    struct statvfs sv {};
-    if (statvfs(dir.c_str(), &sv) == 0)
-        return (uint64_t) sv.f_bavail * (uint64_t) sv.f_frsize;
-#endif
+    std::error_code ec;
+    const auto sp = std::filesystem::space(dir, ec);
+    if (!ec) return (uint64_t) sp.available;
     return 0;
 }
 

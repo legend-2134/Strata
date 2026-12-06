@@ -503,7 +503,10 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         void* abuf = mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         int fd = (abuf != MAP_FAILED) ? ::open(gguf_path.c_str(), O_RDONLY) : -1;
         if (abuf != MAP_FAILED && fd >= 0) {
-            madvise(abuf, map_len, MADV_HUGEPAGE);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+            // Best-effort transparent hugepages (gracefully ignored on WSL2 / kernels without THP).
+            (void) madvise(abuf, map_len, MADV_HUGEPAGE);
+#endif
             constexpr uint64_t kChunk = 32ull << 20;
             const uint64_t chunks = (need + kChunk - 1) / kChunk;
             const unsigned threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));

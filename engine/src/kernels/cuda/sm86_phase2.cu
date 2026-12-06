@@ -269,7 +269,10 @@ __device__ __forceinline__ void cp_async_wait_group() {
 constexpr size_t kP2MaxStreams = 8u;
 constexpr size_t kP2StreamCntElems = 2048u;
 constexpr size_t kP2StreamWorkFloats = 393216u;                                    // 1536 KB/stream (fits Split-K + Q6_K topk16 M<=16!)
-constexpr size_t kP2SplitKCntOffsetFloats = 270336u;                               // 1056 KB (deterministic zero-atomic HC partials T<=32!)
+constexpr size_t kP2SplitKCntOffsetFloats =
+    ((((size_t) strata::core::kCompiledGeometry.hc * 32u *
+       (size_t) (strata::core::kCompiledGeometry.hc_lr + strata::core::kCompiledGeometry.hc) * 8u) +
+      (32u * (size_t) strata::core::kCompiledGeometry.hc * 8u) + 4095u) & ~4095u);   // deterministic zero-atomic HC partials T<=32 for any geometry!
 constexpr size_t kP2SplitKWorkOffsetFloats = kP2SplitKCntOffsetFloats + kP2MaxStreams * kP2StreamCntElems;
 constexpr size_t kP2SplitKBytes = (kP2SplitKWorkOffsetFloats + kP2MaxStreams * kP2StreamWorkFloats) * sizeof(float); // ~13 MiB
 float* get_p2_splitk_buf() {
@@ -3746,7 +3749,14 @@ bool sm86_hc_2kernel_read(const FusedGrArgs* a, int n_tok, float* /*xn_scratch*/
 bool sm86_phase2_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SM86_PHASE2");
-        return !(v != nullptr && v[0] == '0');
+        if (v != nullptr && v[0] == '0') return false;
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return true;
+        }
+        return major >= 8;
     }();
     return on;
 }

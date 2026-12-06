@@ -818,6 +818,8 @@ struct Options {
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    bool kv_resident_auto = false;     ///< --kv-resident auto: size hot VRAM KV cells from live cudaMemGetInfo
+    bool kv_resident_explicit = false; ///< --kv-resident was explicitly supplied on CLI
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -1217,9 +1219,10 @@ void usage() {
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
-                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
-                 "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
-                 "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
+                 "  --kv-resident N|auto KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
+                 "                       cold tail in pinned RAM; 'auto' sizes hot VRAM cells from live GPU VRAM\n"
+                 "                       leaving ~1,850 MiB free for CUDA graphs (full 1M in VRAM on >=32 GB GPUs,\n"
+                 "                       ~894K on 24 GB GPUs) while guarding host MemAvailable. 0 = all in VRAM.\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
@@ -3833,7 +3836,17 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
-        else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--kv-resident") {
+            const std::string kvv = next("--kv-resident");
+            o.kv_resident_explicit = true;
+            if (kvv == "auto") {
+                o.kv_resident_auto = true;
+                o.kv_resident = 0;
+            } else {
+                o.kv_resident_auto = false;
+                o.kv_resident = std::atoll(kvv.c_str());
+            }
+        }
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -7508,6 +7521,92 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: global context %lld partitioned across --batch %d -> %lld tokens/slot\n",
                          (long long) o.max_context, o.batch, (long long) per_slot_ctx);
             o.max_context = per_slot_ctx;
+        }
+        // Portability & Hardware Auto-Config: --kv-resident auto (or unset with --max-context >= 262144 and --kv q4_0)
+        // Queries live cudaMemGetInfo after backbone load and sizes hot VRAM QSA cells to leave ~1,850 MiB free
+        // for CUDA Graphs & scratch (~894K cells on 24 GB RTX 3090/4090; full 1,048,576 100% VRAM-resident on
+        // 32 GB RTX 5090 / 48 GB A6000), while checking host MemAvailable so 32 GB RAM hosts never swap.
+        const bool want_kv_auto = !multi_gpu && o.batch <= 1 && !o.kv_grow && g.n_qsa_layers() > 0 &&
+                                  (o.kv_resident_auto ||
+                                   (!o.kv_resident_explicit && o.max_context >= 262144 && o.kv == "q4_0"));
+        if (want_kv_auto) {
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > 0) {
+                uint64_t experts_vram = 0;
+                const auto& elay = strata::kernels::cpu::expert_layout();
+                for (int64_t l = 0; l < elay.n_layers; ++l)
+                    experts_vram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
+                const uint64_t df2_vram = (o.draft == "dflash2" || o.draft == "auto") ? (450ull << 20) : 0ull;
+                uint64_t post_graph_reserve = 1850ull << 20;
+                const int64_t min_cells = strata::core::qsa_kv_resident_min();
+                const int64_t page_sz = std::max<int64_t>(64, strata::core::qsa_shapes(g).page_size);
+
+                strata::core::qsa_set_kv_resident(0);
+                const uint64_t full_sess = (uint64_t) strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+                const uint64_t fixed_after = experts_vram + df2_vram + post_graph_reserve;
+
+                if ((uint64_t) fb >= fixed_after + full_sess) {
+                    o.kv_resident = 0;
+                    strata::core::qsa_set_kv_resident(0);
+                    std::fprintf(stderr,
+                                 "strata generate: --kv-resident auto: %.2f GiB GPU VRAM free -> full %lld tokens "
+                                 "100%% VRAM-resident (est. %.2f GiB post-graph headroom)\n",
+                                 (double) fb / 1073741824.0, (long long) o.max_context,
+                                 (double) ((uint64_t) fb - experts_vram - df2_vram - full_sess) / 1073741824.0);
+                } else {
+                    auto solve_cells = [&](uint64_t reserve_bytes) -> int64_t {
+                        const uint64_t budget = ((uint64_t) fb > experts_vram + df2_vram + reserve_bytes)
+                                                    ? ((uint64_t) fb - experts_vram - df2_vram - reserve_bytes)
+                                                    : 0ull;
+                        int64_t lo = min_cells, hi = o.max_context - page_sz, best = min_cells;
+                        while (lo <= hi) {
+                            const int64_t mid = ((lo + hi) / 2 / page_sz) * page_sz;
+                            if (mid < min_cells) break;
+                            strata::core::qsa_set_kv_resident(mid);
+                            const uint64_t sb = (uint64_t) strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+                            if (sb <= budget) { best = mid; lo = mid + page_sz; }
+                            else { hi = mid - page_sz; }
+                        }
+                        return best;
+                    };
+                    int64_t chosen = solve_cells(post_graph_reserve);
+                    // Host RAM safety guard (32 GB RAM systems): verify pinned cold KV spillover will not force swap.
+                    const uint64_t b_per_cell = (uint64_t) g.n_qsa_layers() *
+                                                (o.kv == "q4_0" ? 544ull : (o.kv == "k8v4" ? 816ull : (o.kv == "int8" ? 1056ull : 2048ull)));
+                    const uint64_t cold_est = (uint64_t) std::max<int64_t>(0, o.max_context - chosen) * b_per_cell;
+                    if (const auto avail_ram = strata::core::available_host_bytes(); avail_ram.has_value()) {
+                        constexpr uint64_t kHostSafeMargin = 3ull << 30;
+                        if (*avail_ram < cold_est + kHostSafeMargin) {
+                            const int64_t tighter = solve_cells(1200ull << 20);
+                            if (tighter > chosen) {
+                                std::fprintf(stderr,
+                                             "strata generate: --kv-resident auto: host MemAvailable %.2f GiB tight "
+                                             "for %.2f GiB cold KV spillover; raising hot VRAM cells %lld -> %lld\n",
+                                             (double) *avail_ram / 1073741824.0, (double) cold_est / 1073741824.0,
+                                             (long long) chosen, (long long) tighter);
+                                chosen = tighter;
+                            } else {
+                                std::fprintf(stderr,
+                                             "strata generate: WARNING: host MemAvailable %.2f GiB is tight for "
+                                             "%.2f GiB cold KV spillover (consider --ple-io direct or lower --max-context)\n",
+                                             (double) *avail_ram / 1073741824.0, (double) cold_est / 1073741824.0);
+                            }
+                        }
+                    }
+                    o.kv_resident = (chosen >= o.max_context - page_sz) ? 0 : chosen;
+                    strata::core::qsa_set_kv_resident(o.kv_resident);
+                    const uint64_t chosen_sb = (uint64_t) strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+                    std::fprintf(stderr,
+                                 "strata generate: --kv-resident auto: %.2f GiB GPU VRAM free -> %lld / %lld cells "
+                                 "hot in VRAM (session %.2f GiB, est. %.0f MiB post-graph free)\n",
+                                 (double) fb / 1073741824.0,
+                                 (long long) (o.kv_resident > 0 ? o.kv_resident : o.max_context),
+                                 (long long) o.max_context, (double) chosen_sb / 1073741824.0,
+                                 (double) ((uint64_t) fb > experts_vram + df2_vram + chosen_sb
+                                               ? (uint64_t) fb - experts_vram - df2_vram - chosen_sb
+                                               : 0ull) / 1048576.0);
+                }
+            }
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");

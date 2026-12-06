@@ -1,189 +1,131 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# Strata Qwen4-35B-A3B Apex
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+**`376.6 tok/s` reasoning · `341.7 tok/s` live HTTP code · `206–223 tok/s` at 1,048,576 (1M) context on a single 24 GB RTX 3090 (238–250W stock cap).**
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+All `10,240` routed MoE experts stay 100% resident in GDDR6X (`21.84 GiB` VRAM used, `1.76+ GiB` free post-graph), with **`0 / 512` greedy token drift** vs. `T=1` decode and **zero 2-bit quantization** (`IQ3_M` backbone + `Q6_K` full `248,320`-vocab head + `Q8_0` DFlash2 Apex drafter).
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+---
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+## Verified Benchmark Scoreboard
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+Measured on a **single stock RTX 3090 24 GB (`238–250W`, stock clocks)** · Ryzen 5 5600X · DDR4 · PCIe Gen4 x16 · `Qwen4-35B-A3B-Heretic-IQ3_M` · `qwen4-35b-a3b-dflash2-apex.q8_0.pack` · `STRATA_SM86_PHASE2=1` · `STRATA_TREE_SPEC=auto` · `Q4_0` KV (`--kv-resident 894784` / `auto`) · `--ple-io ram` · Layer-23 pruning gate OFF.
 
-## Models
+| Workload | Context | Mode | Steady / HTTP Speed | Acceptance / Quality | Post-Graph Free VRAM |
+|---|---:|---|---:|---|---:|
+| **Math (`<think>`)** | 4K | `W=8` / `auto-EMA` | **`376.56`** / `369.44 tok/s` | `4.61` / `4.45 tok/rd` | `6,848 MiB` |
+| **Code (Python LRU)** | 4K | `W=8` / `auto-EMA` | **`322.55`** / `320.09 tok/s` | `4.00` / `3.82 tok/rd` | `6,848 MiB` |
+| **Live HTTP Code (`:8090`)** | 1M armed | `auto-EMA` (`128` tok) | **`341.7 tok/s`** (HTTP wall) | `finish=stop`, `<think>` + code | `1,764 MiB` |
+| **Raw Target Baseline** | 4K | `T=1` (no draft) | `152.96 tok/s` | `1.00 tok/rd` (`6.53 ms/tok`) | `6,848 MiB` |
+| **Prose (`W=1` skip active)** | 4K | `auto-EMA` | `178.33 tok/s` | `W=1` skips DF2 (`6.26 ms/rd`) | `6,848 MiB` |
+| **1M Multi-Needle Recall** | **1,000,000** | `auto-EMA` / `W=8` | **`223.29`** / `219.16 tok/s` | **`4 / 4` exact hits** (`2.94` / `3.24 tok/rd`) | `1,866 MiB` |
+| **1M Code (Python LRU)** | **999,483** | `auto-EMA` / `W=8` | **`206.03`** / `197.35 tok/s` | `2.81` / `2.96 tok/rd` (Window-Rel RoPE) | `1,916 MiB` |
+| **1M Raw Target Baseline** | **1,000,000** | `T=1` (no draft) | `124.09 tok/s` | `1.00 tok/rd` | `1,860 MiB` |
+| **1M Warm NVMe Prefix Restore** | **1,000,000** | 16K GDN/QSA ckpts | **`14.42 s`** (`78,183 tok/s`) | 61/61 cached blocks bit-exact | `1,866 MiB` |
+| **8x128K Concurrent Batch** | 8 x 128K | `--batch 8` (`Plain M=8`) | **`599.0 tok/s`** GPU (`459.2` HTTP) | `11.84 ms/win` | `2,819 MiB` |
+| **8x128K Batched Apex DF2** | 8 x 128K | `--batch 8` (`kVerifyMaxT=32`) | **`532.0 tok/s`** GPU (`405.8` HTTP) | `2.48 tok/slot/rd` (`147.9%`, 0 deferred) | `1,869 MiB` |
+| **Greedy Parity (`P2_UNIFIED_TC=1`)** | 4K | `W=8` & `auto-EMA` vs `T=1` | **`0 / 512` drift** | `0/256` Code + `0/256` Prose bit-exact | — |
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+---
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+## 3-Command Quickstart
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+### 1. Get the Multi-Arch Binary (`sm_86` · `sm_89` · `sm_120`)
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+Download the prebuilt Linux x86_64 release tarball (supports RTX 3090, RTX 4090, and RTX 5090 in a single fatbinary):
 
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
-
-[Model guide and compatibility](docs/QWEN36.md).
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.19-windows-x64-setup.exe` · `Strata-0.2.19-linux-x86_64.AppImage` · `Strata-0.2.19-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+```bash
+tar -xzf strata-qwen4-apex-linux-x86_64.tar.gz
+cd strata-qwen4-apex-linux-x86_64
 ```
 
-**Windows PowerShell**
+Or build from source in 3 lines (requires CUDA Toolkit >= 12.8; CUDA 13.0+ for native `sm_120` Blackwell SASS):
 
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+```bash
+cmake -S engine -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_CUDA=ON -DSTRATA_WINDOW_MAX_T=32 \
+  -DCMAKE_CUDA_ARCHITECTURES="86;89;120"
+cmake --build build-release --target strata -j "$(nproc)"
 ```
 
-On Windows, open a new terminal afterwards. Then:
+### 2. Download the Model Weights & Apex Drafter
 
-```sh
-strata launch
+```bash
+export MODEL_DIR="./models/qwen4-35b-a3b-iq3m"
+export DFLASH2_PACK="./models/qwen4-35b-a3b-dflash2-apex.q8_0.pack"
+
+# Target Qwen4-35B-A3B IQ3_M GGUF + Strata pack (replace <HF_ORG> with your chosen GGUF repo)
+hf download <HF_ORG>/Qwen4-35B-A3B-Heretic-IQ3_M-GGUF --local-dir "$MODEL_DIR"
+
+# Distilled Apex Q8_0 DFlash2 drafter (401 MiB, full 248K shared head)
+hf download <HF_USER>/Qwen4-35B-A3B-Heretic-DFlash2-Apex-Q8_0 \
+  qwen4-35b-a3b-dflash2-apex.q8_0.pack --local-dir "$(dirname "$DFLASH2_PACK")"
 ```
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+### 3. Launch at 1M Context & Test
 
-</details>
+```bash
+PACK_DIR="$MODEL_DIR/pack" \
+GGUF_PATH="$MODEL_DIR/Qwen4-35B-A3B-Heretic-IQ3_M.gguf" \
+DFLASH2_PATH="$DFLASH2_PACK" \
+./bin/run-apex-1m.sh
+```
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+Query the live OpenAI-compatible server on `http://127.0.0.1:8090`:
 
-<a id="build-from-source"></a>
+```bash
+curl -s http://127.0.0.1:8090/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b-a3b-heretic",
+    "messages": [{"role": "user", "content": "Write a C++20 lock-free SPSC ring buffer."}],
+    "max_tokens": 512,
+    "temperature": 0.0
+  }'
+```
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+> **Stock (Un-Abliterated) `Qwen4-35B-A3B` Users:** You can convert upstream BF16 `RadixArk/Qwen4-35B-A3B-Dflash2` into an Apex-format `.q8_0.pack` (full 248,320 shared head, 0 MiB duplicate LM head) in under 60 seconds:
+> ```bash
+> hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./radixark-dflash2
+> python3 tools/distill_dflash2/pack_dflash2.py \
+>   --from-hf-dir ./radixark-dflash2 \
+>   --out ./qwen4-35b-a3b-dflash2-stock.q8_0.pack
+> ```
 
-<a id="what-you-need"></a>
+---
 
-## Hardware
+## Hardware Requirements
 
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+| Component | Minimum (24 GB Tier) | Recommended (32 GB+ Tier) |
+|---|---|---|
+| **GPU** | NVIDIA Ampere (`sm_86`: RTX 3090 / 3090 Ti / A5000) or Ada (`sm_89`: RTX 4090 / L40S), **>= 24 GB VRAM** | NVIDIA Blackwell (`sm_120`: RTX 5090 32 GB) or RTX A6000 / L40S (48 GB) |
+| **1M KV Placement (`--kv-resident auto`)** | `~894,784` Q4_0 cells hot in VRAM + `1.25 GiB` cold spillover in pinned RAM (`~1.85 GiB` VRAM headroom) | Full `1,048,576` tokens **100% VRAM-resident** (zero cold spillover) |
+| **System RAM** | **32 GB** (`~13.5 GiB` host footprint at 1M: `10.73 GiB` pinned Layer-2 Engram + `1.25 GiB` cold KV + runtime) | **64 GB** (multi-session RAM conversation parking & `--batch 8`) |
+| **OS** | Linux x86_64 or Windows **WSL2** (CUDA driver >= 560; optional `sudo sysctl -w vm.nr_hugepages=5600` for lowest-latency Engram pinning) | Linux x86_64 with NVMe SSD for 16K prefix checkpoints |
 
-<a id="using-it"></a>
+Ready-made configs are shipped in `configs/strata-apex-24gb-1m.json` and `configs/strata-apex-32gb-1m.json`.
 
-## Tools
+---
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
+## How It Works — The 5 Architectural Unlocks
 
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
+1. **Bypassing GeForce Ampere's 2x `HMMA.F32` Throttle (`IMMA.16832.S8` + Zero-Padding SoA):**
+   GeForce `sm_86` (RTX 3090) caps `HMMA.16816.F32` at half rate, whereas `IMMA.16832.S8` (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`) runs at full tensor throughput. All `IQ3_S` dense & routed MoE projections are repacked into a 5-plane Warp-Line SoA (`+0.0 MiB` padding) and `Q4_K` layers into Marlin SoA, paired with dynamic `Q8_1` activation quantization and a 4-CTA/SM zero-spill `Q6_K` LM head running at **`819–866 GB/s`** (`0.509 ms` for all `248,320` logits).
+2. **4-Tier 1M Context Memory Engine:**
+   - **Tier 1 (GDDR6X):** `894K`–`1M` tokens of Hadamard-rotated 4-bit `UE5M3` QSA KV + `325 MiB` `FP8` Indexer (`530 GB/s`, `80.1 us/layer`) + `32 KiB` SMEM 262K-bit block-union gather.
+   - **Tier 2 (Pinned DDR4 Zero-Copy):** `10.73 GiB` Layer-2 (`blk.1`) Engram table loaded into `MADV_HUGEPAGE` RAM and mapped via `cudaHostRegister(Portable | Mapped)` for `4.1 us` single-kernel GPU gather over PCIe Gen4 x16.
+   - **Tier 3 (Cold Pinned RAM):** Automatic `--kv-resident auto` cold KV tail with `/proc/meminfo` `MemAvailable` swap protection.
+   - **Tier 4 (NVMe 16K Checkpoints):** Content-addressed 16K-token GDN FP32 + QSA/PLE checkpoints with automatic 16 GiB LRU & 25 GiB free-space guards (`14.42 s` warm 1M restore).
+3. **Full `248,320`-Vocab Shared Head + 1-CTA `16x16` Viterbi Tree (`0 MiB` Extra Head VRAM):**
+   Instead of clipping `DFlash2` to a `40K` English sub-vocabulary, `DFlash2` binds directly to the target model's repacked `Q6_K` `output.weight` and `token_embd.weight`, compresses its bilinear `CandidateSelector` codebooks to `Q8_0`, and builds optimal `W <= 8` speculation trees in a single CTA (`select_tree_kernel`) inside static CUDA Graphs (`auto-EMA {W1, W4, W8}` with full DFlash2 bypass on `W=1` stretches).
+4. **Window-Relative `[0..2055]` `DFlash2` RoPE + `f64` QSA Modulo:**
+   At `pos = 1,000,000`, `float32` / hardware `RRO.SINCOS` loses `0.0625 rad/ULP` and pushes a 2K-window drafter out of distribution. `DFlash2` stores un-rotated `BF16` K in its `2,064`-slot ring buffer and applies precomputed `f64`-exact FP16 window-relative angles `[0..2055]` on-the-fly during attention, while QSA and the Indexer perform `double` `fmod(pos * inv_freq, 2*pi)` range reduction — lifting 1M decode to **`206–223 tok/s`**.
+5. **Clean `BF16 -> Q8_0` TVP Distillation (`arXiv:2611.00588`):**
+   Three alternating on-policy cycles (`1.60M` target tokens across Math `<think>`, Code/JSON/Tool-use, Tech, and Prose) initialized from clean BF16 `RadixArk/Qwen4-35B-A3B-Dflash2`, annealing KL -> Total Variation Distance (`0.20 -> 0.50 -> 0.75`) with co-trained Viterbi `CandidateSelector` and exact `Q8_0` STE QAT, lifting held-out `W=8` acceptance from `2.53 -> 3.89 tok/rd` (`d1`: `52.3% -> 74.4%`).
 
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
+---
 
-## Help
+## License & Credits
 
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/bisonbet"><img src="https://images.weserv.nl/?url=github.com/bisonbet.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="bisonbet" title="bisonbet"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+- **Engine & Fork Code:** MIT License ([LICENSE](LICENSE)) — built on upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT) and vendored `ggml` (MIT).
+- **Base Target Model:** `Qwen/Qwen4-35B-A3B` by Alibaba Qwen (Apache-2.0).
+- **Upstream Draft Architecture & Base Weights:** `RadixArk/Qwen4-35B-A3B-Dflash2` (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream license metadata).

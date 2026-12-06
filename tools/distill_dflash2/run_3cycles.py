@@ -12,12 +12,13 @@ import subprocess
 import sys
 import time
 
-PY = "/home/qwen/vllm-env/bin/python3"
+PY = os.environ.get("PYTHON_BIN", sys.executable)
 DIR = os.path.dirname(os.path.abspath(__file__))
-TMP_DIR = "/home/qwen/.cache/strata-nvme/distill_tmp"
+DATA_DIR = os.environ.get("STRATA_DATA_DIR", "./data")
+TMP_DIR = os.environ.get("STRATA_DISTILL_TMP", os.path.expanduser("~/.cache/strata-nvme/distill_tmp"))
 TABLES = os.path.join(TMP_DIR, "heretic_frozen_tables.pt")
-STOCK_PACK = "/home/qwen/src/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0.pack"
-FINAL_PACK = "/home/qwen/src/Strata-data/dflash2/qwen4-35b-a3b-dflash2-heretic.q4_0.pack"
+STOCK_PACK = os.environ.get("DFLASH2_STOCK_PACK", os.path.join(DATA_DIR, "dflash2/qwen4-35b-a3b-dflash2.q4_0.pack"))
+FINAL_PACK = os.environ.get("DFLASH2_FINAL_PACK", os.path.join(DATA_DIR, "dflash2/qwen4-35b-a3b-dflash2-heretic.q4_0.pack"))
 
 
 def free_gib() -> float:

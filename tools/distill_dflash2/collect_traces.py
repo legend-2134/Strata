@@ -27,12 +27,13 @@ import urllib.request
 
 RECORD_BYTES = 10528  # sizeof(strata::kernels::DistillRecord)
 
-STRATA = "/home/qwen/builds/strata-qwen4/build/strata"
-PACK = "/home/qwen/src/Strata-data/packs/qwen4-35b-heretic-iq3m"
-GGUF = "/home/qwen/models/qwen4-35b-a3b-heretic-iq3m/Qwen4-35B-A3B-Heretic-IQ3_M.gguf"
-PROF = f"{PACK}/expert-profile.bin"
-SERVER_PY = "/home/qwen/src/Strata/serve/server.py"
-CU13_LIB = "/home/qwen/vllm-env/lib/python3.14/site-packages/nvidia/cu13/lib"
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
+STRATA = os.environ.get("STRATA_BIN", os.path.join(REPO_ROOT, "build/strata"))
+PACK = os.environ.get("STRATA_PACK_DIR", "./packs/qwen4-35b-heretic-iq3m")
+GGUF = os.environ.get("GGUF_PATH", "./Qwen4-35B-A3B-Heretic-IQ3_M.gguf")
+PROF = os.environ.get("EXPERT_PROFILE", f"{PACK}/expert-profile.bin")
+SERVER_PY = os.environ.get("STRATA_SERVER_PY", os.path.join(REPO_ROOT, "serve/server.py"))
+CU13_LIB = os.environ.get("CUDA_LIB_DIR", "")
 
 
 def free_gib(path: str = "/") -> float:
@@ -216,12 +217,12 @@ def main() -> None:
             "--batch", "8", "--spec", "2", "--prompt-cache", "0", "--conversation-cache-mib", "0",
             "--adapt-async", "1",
         ],
-        "cwd": "/home/qwen/src/Strata",
+        "cwd": REPO_ROOT,
         "tokenizer": f"{PACK}/tokenizer",
         "arch": "qwen4exp",
         "model_name": "qwen4-35b-a3b-heretic",
         "log": eng_log,
-        "lib_dirs": [CU13_LIB],
+        "lib_dirs": [CU13_LIB] if CU13_LIB else [],
         "port": args.port,
         "host": "127.0.0.1",
         "open_browser": False,
@@ -230,8 +231,7 @@ def main() -> None:
         json.dump(cfg, f, indent=2)
 
     env = os.environ.copy()
-    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    env["CUDA_VISIBLE_DEVICES"] = "1"
+    env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     env["STRATA_NO_ACQUIRE"] = "1"
     env["STRATA_EXP_MODE"] = "9"
     env["STRATA_NV_CHUNK"] = "0"
@@ -240,11 +240,12 @@ def main() -> None:
     env["STRATA_PREFILL_WARM"] = "0"
     env["STRATA_SM86_PHASE2"] = "1"
     env["STRATA_DISTILL_DIR"] = args.out_dir
-    env["LD_LIBRARY_PATH"] = CU13_LIB + ":" + env.get("LD_LIBRARY_PATH", "")
+    if CU13_LIB:
+        env["LD_LIBRARY_PATH"] = CU13_LIB + ":" + env.get("LD_LIBRARY_PATH", "")
 
     srv_log = open(srv_log_path, "w")
     proc = subprocess.Popen(
-        ["/home/qwen/vllm-env/bin/python3", SERVER_PY,
+        [os.environ.get("PYTHON_BIN", sys.executable), SERVER_PY,
          "--engine", "strata", "--config", cfg_path, "--port", str(args.port)],
         env=env, stdout=srv_log, stderr=subprocess.STDOUT, preexec_fn=os.setsid,
     )
