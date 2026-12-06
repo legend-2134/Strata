@@ -57,7 +57,7 @@ export DFLASH2_PACK="./models/qwen4-35b-a3b-dflash2-apex.q8_0.pack"
 hf download <HF_ORG>/Qwen4-35B-A3B-Heretic-IQ3_M-GGUF --local-dir "$MODEL_DIR"
 
 # Distilled Apex Q8_0 DFlash2 drafter (401 MiB, full 248K shared head)
-hf download <HF_USER>/Qwen4-35B-A3B-Heretic-DFlash2-Apex-Q8_0 \
+hf download ginger-of-east/Qwen4-35B-A3B-Heretic-DFlash2-Apex-Q8_0 \
   qwen4-35b-a3b-dflash2-apex.q8_0.pack --local-dir "$(dirname "$DFLASH2_PACK")"
 ```
 
